@@ -843,6 +843,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     const runNav = async (): Promise<void> => {
       // Clear any prior search state first
       await this.resetSearch()
+      await this.settle(120)
 
       const typed = await this.fillField({
         selectors: SEL.searchBox,
@@ -852,54 +853,75 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       })
       if (!typed) throw new Error('WhatsApp search box not available')
 
-      await this.run<void>(
-        `const want = ${this.q(chatId)}.trim().toLowerCase();
-         const needle = want.slice(0, 12);
-         // Wait for a row that plausibly IS the target, not merely for any titled row.
-         // The old loop broke on iteration 0 because the recents list already has
-         // titles, so it never actually waited for search results — it just paid a
-         // flat 80ms and then risked clicking whatever row happened to be first.
-         for (let i = 0; i < 24; i++) {
-           const hit = $$(${this.q(SEL.row)}).some((r) => {
-             const t = r.querySelector(${this.q(SEL.rowTitle)});
-             const title = t && (t.getAttribute('title') || text(t));
-             return !!title && title.trim().toLowerCase().indexOf(needle) !== -1;
-           });
-           if (hit) break;
-           await sleep(30);
-         }
-         await sleep(60);`,
-        { fallback: undefined, degradeOnError: false, label: 'whatsapp: await results' }
-      )
-
-      // Prefer an exact title match; fall back to the first titled row.
-      const rowExpr = `(() => {
-        const want = ${this.q(chatId)}.trim().toLowerCase();
+      // Poll up to 4 seconds for a matching search result row
+      const findRowExpr = `(() => {
+        const clean = (s) => (s || '').toLowerCase().replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ').replace(/\\s+/g, ' ').trim();
+        const want = clean(${this.q(chatId)});
+        const wantDigits = ${this.q(chatId)}.replace(/\\D/g, '');
+        const rows = $$(${this.q(SEL.row)});
         const titled = [];
-        for (const r of $$(${this.q(SEL.row)})) {
+        for (const r of rows) {
           const t = r.querySelector(${this.q(SEL.rowTitle)});
-          const title = t && (t.getAttribute('title') || text(t));
-          if (title) titled.push({ r, title: title.trim().toLowerCase() });
+          const title = t ? (t.getAttribute('title') || text(t)) : '';
+          if (title) {
+            titled.push({ r, cleanTitle: clean(title), rawTitle: title });
+          }
         }
-        const hit = titled.find((x) => x.title === want || x.title.includes(want) || want.includes(x.title)) || titled[0];
-        return hit ? hit.r : null;
+        // 1. Exact clean match (highest priority)
+        let hit = titled.find((x) => x.cleanTitle === want);
+        if (hit) return hit.r;
+
+        // 2. Phone number digits match
+        if (wantDigits && wantDigits.length >= 7) {
+          hit = titled.find((x) => {
+            const digits = x.cleanTitle.replace(/\\D/g, '');
+            return digits === wantDigits || digits.endsWith(wantDigits) || wantDigits.endsWith(digits);
+          });
+          if (hit) return hit.r;
+        }
+
+        // 3. Starts with match (e.g. "Ahmad" matching "Ahmad Bukhari" only if no exact "Ahmad" exists)
+        hit = titled.find((x) => x.cleanTitle.startsWith(want) || want.startsWith(x.cleanTitle));
+        if (hit) return hit.r;
+
+        return null;
       })()`
 
-      const clicked = await this.clickElement(rowExpr, {
+      let rowFound = false
+      for (let i = 0; i < 40; i++) {
+        rowFound = await this.run<boolean>(`Boolean(${findRowExpr})`, { fallback: false, label: 'whatsapp: poll row' })
+        if (rowFound) break
+        await this.settle(100)
+      }
+
+      if (!rowFound) {
+        await this.resetSearch()
+        throw new Error(`WhatsApp: no chat found matching "${chatId}"`)
+      }
+
+      const clicked = await this.clickElement(findRowExpr, {
         timeoutMs: 4000,
         label: 'whatsapp: open chat'
       })
-      if (!clicked) throw new Error(`WhatsApp: no chat found for "${chatId}"`)
+      if (!clicked) {
+        await this.resetSearch()
+        throw new Error(`WhatsApp: could not click chat for "${chatId}"`)
+      }
 
-      const opened = await this.run<boolean>(
-        `const c = await waitFor(() => pick(${this.q(SEL.composer)}), 5000);
-         return !!c;`,
-        { fallback: false, degradeOnError: false, label: 'whatsapp: confirm open' }
-      )
-      if (!opened) throw new Error(`WhatsApp: could not open the chat with "${chatId}"`)
+      // Wait up to 4s and verify that the target chat actually opened in the header
+      let opened = false
+      for (let i = 0; i < 35; i++) {
+        opened = await this.chatIsOpen(chatId)
+        if (opened) break
+        await this.settle(100)
+      }
 
       // Clean search box so left pane returns to normal
       await this.resetSearch()
+
+      if (!opened) {
+        throw new Error(`WhatsApp: opened chat did not match target "${chatId}"`)
+      }
     }
 
     this.activeNavChatId = chatId
@@ -1133,44 +1155,27 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     super.dispose()
   }
 
-  /** Already looking at this conversation? Then skip the search entirely. */
   private async chatIsOpen(chatId: string): Promise<boolean> {
     return this.run<boolean>(
-      `const want = ${this.q(chatId)}.trim().toLowerCase();
-       const wantDigits = want.replace(/\\D/g, '');
+      `const clean = (s) => (s || '').toLowerCase().replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ').replace(/\\s+/g, ' ').trim();
+       const want = clean(${this.q(chatId)});
+       const wantDigits = ${this.q(chatId)}.replace(/\\D/g, '');
        const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
        if (!main) return false;
 
-       // 1. Check conversation header text / title
+       // Check conversation header text / title
        const header = main.querySelector('header');
        if (header) {
          const titleEl = header.querySelector('span[title], div[title], h2, [data-testid="conversation-info-header-chat-title"]');
-         const titleText = titleEl ? (titleEl.getAttribute('title') || text(titleEl)).toLowerCase() : '';
-         const fullHeaderText = (header.textContent || '').toLowerCase();
-         if (titleText && (titleText === want || titleText.includes(want) || want.includes(titleText))) {
+         const titleText = clean(titleEl ? (titleEl.getAttribute('title') || text(titleEl)) : '');
+         if (titleText && (titleText === want || titleText.startsWith(want) || want.startsWith(titleText))) {
            return true;
          }
-         if (wantDigits && wantDigits.length >= 7 && (titleText.replace(/\\D/g, '').includes(wantDigits) || fullHeaderText.replace(/\\D/g, '').includes(wantDigits))) {
-           return true;
-         }
-         if (fullHeaderText && (fullHeaderText.includes(want) || want.includes(fullHeaderText))) {
-           return true;
-         }
-         const words = want.split(/\\s+/).filter(w => w.length >= 3);
-         if (words.length > 0 && words.some(w => titleText.includes(w) || fullHeaderText.includes(w))) {
-           return true;
-         }
-       }
-
-       // 2. Check currently selected row in left sidebar
-       const selectedRow = document.querySelector('#pane-side div[role="row"][aria-selected="true"], #side div[role="row"][aria-selected="true"], div[role="listitem"][aria-selected="true"]');
-       if (selectedRow) {
-         const titleEl = selectedRow.querySelector('span[title]:not([data-testid="last-msg-status"]), div[title], span._ao3e, span.selectable-text');
-         const title = titleEl && (titleEl.getAttribute('title') || text(titleEl));
-         if (title) {
-           const tl = title.trim().toLowerCase();
-           if (tl === want || want.includes(tl) || tl.includes(want)) return true;
-           if (wantDigits && wantDigits.length >= 7 && tl.replace(/\\D/g, '').includes(wantDigits)) return true;
+         if (wantDigits && wantDigits.length >= 7) {
+           const titleDigits = titleText.replace(/\\D/g, '');
+           if (titleDigits && (titleDigits === wantDigits || titleDigits.endsWith(wantDigits) || wantDigits.endsWith(titleDigits))) {
+             return true;
+           }
          }
        }
 
