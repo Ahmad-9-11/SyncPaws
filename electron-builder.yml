@@ -25,16 +25,23 @@ win:
     - target: nsis
       arch:
         - x64
+    - target: portable
+      arch:
+        - x64
   icon: assets/icons/app.ico
   artifactName: ${productName}-${version}-${arch}.${ext}
 
 nsis:
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: SyncPaws
+
+portable:
+  artifactName: ${productName}-Portable-${version}-${arch}.${ext}
 
 mac:
   category: public.app-category.productivity
