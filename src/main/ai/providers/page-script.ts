@@ -102,8 +102,8 @@ export type PageLoginState = 'in' | 'out' | 'unknown'
  */
 export function probeLoginScript(loggedIn: string[], loggedOut: string[]): string {
   return snippet(`
-    if (__sp.pick(${json(loggedIn)})) return 'in';
     if (__sp.pick(${json(loggedOut)})) return 'out';
+    if (__sp.pick(${json(loggedIn)})) return 'in';
     return 'unknown';
   `)
 }

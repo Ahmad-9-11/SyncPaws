@@ -347,17 +347,23 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
          return txt.includes('typing...') || txt.includes('recording audio...');
        })();
 
-        // Query all message elements in order without duplicates
-        const allMessageNodes = Array.from(main.querySelectorAll('div.message-in, div.message-out, div[data-id], div.focusable-list-item, div[role="row"], div[data-testid="msg-container"]'));
+       // Check if current chat is a group chat; in 1:1 chats author labels are never rendered
+       const isGroupChat = ${this.q(chatId)}.includes('@g.us') || (() => {
+         const header = main.querySelector('header');
+         if (!header) return false;
+         return !!header.querySelector('[data-testid="group-chat-pfp"]') || !!header.querySelector('span[title*=", "]');
+       })();
+
+       const rawMessageNodes = Array.from(main.querySelectorAll('div.message-out, div.message-in'));
         const rows = [];
         const seenNodes = new Set();
-        for (const node of allMessageNodes) {
-          const container = node.classList.contains('message-in') || node.classList.contains('message-out')
-            ? node
-            : (node.closest('.message-in, .message-out') || node.querySelector('.message-in, .message-out') || node);
-          if (!seenNodes.has(container)) {
-            seenNodes.add(container);
-            rows.push(container);
+        for (const node of rawMessageNodes) {
+          // Skip inner quoted preview wrappers that might share message class
+          const parentMsg = node.parentElement?.closest('.message-out, .message-in');
+          if (parentMsg) continue;
+          if (!seenNodes.has(node)) {
+            seenNodes.add(node);
+            rows.push(node);
           }
         }
 
@@ -399,65 +405,26 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
 
         for (const el of rows.slice(-${Math.max(1, limit * 2)})) {
           const fullId = el.getAttribute('data-id') || el.closest('[data-id]')?.getAttribute('data-id') || el.querySelector('[data-id]')?.getAttribute('data-id') || '';
-          const isOutFromId = fullId.startsWith('true_') || fullId.includes('_true_');
-          const isInFromId = fullId.startsWith('false_') || fullId.includes('_false_');
+          const isOutFromId = fullId.startsWith('true_');
+          const isInFromId = fullId.startsWith('false_');
           const skipMedia = !!fullId && knownMedia.has(fullId);
 
-          const hasOutClass = el.classList.contains('message-out') || !!el.closest('.message-out') || !!el.querySelector('.message-out');
-          const hasInClass = el.classList.contains('message-in') || !!el.closest('.message-in') || !!el.querySelector('.message-in');
-          const hasTailOut = !!el.querySelector('[data-icon="tail-out"], [data-testid="tail-out"], [data-icon*="tail-out"]');
-          const hasTailIn = !!el.querySelector('[data-icon="tail-in"], [data-testid="tail-in"], [data-icon*="tail-in"]');
-          const hasCheckmark = !!el.querySelector('[data-icon*="check"], [data-icon*="dblcheck"], [data-icon="msg-time"], [data-testid*="check"], [data-testid*="dblcheck"], [data-testid="msg-time"]');
+          // Definitive outgoing determination:
+          // In WhatsApp Web, .message-out is ALWAYS sent by user (right side, green).
+          // .message-in is ALWAYS received from contact (left side, white).
+          let isOut = false;
+          if (el.classList.contains('message-out') || el.closest('.message-out') || isOutFromId) {
+            isOut = true;
+          } else if (el.classList.contains('message-in') || el.closest('.message-in') || isInFromId) {
+            isOut = false;
+          } else if (el.querySelector('[data-testid="tail-out"], [data-icon*="check"], [data-testid*="check"], [data-icon="msg-time"]')) {
+            isOut = true;
+          } else if (el.querySelector('[data-testid="tail-in"]')) {
+            isOut = false;
+          }
+          const sideConfident = true;
 
           const pre = (el.getAttribute('data-pre-plain-text') || el.closest('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || el.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || '').trim();
-          const preLower = pre.toLowerCase();
-          const isOutFromPre = preLower.includes('you:') || preLower.includes('me:');
-
-          // Definitive outgoing vs incoming determination.
-          // Confidence matters: only "confident" verdicts get cached for later polls,
-          // so a message can never flip sides between two scrapes.
-          let isOut = false;
-          let sideConfident = true;
-          if (isOutFromId) {
-            isOut = true;
-          } else if (isInFromId) {
-            isOut = false;
-          } else if (hasOutClass && !hasInClass) {
-            isOut = true;
-          } else if (hasInClass && !hasOutClass) {
-            isOut = false;
-          } else if (hasTailOut || hasCheckmark) {
-            // Delivery receipts only ever render on your own messages.
-            isOut = true;
-          } else if (hasTailIn) {
-            isOut = false;
-          } else if (isOutFromPre) {
-            isOut = true;
-          } else if (hasOutClass) {
-            isOut = true;
-          } else {
-            // Geometric fallback: an outgoing bubble hugs the RIGHT edge of its own row.
-            // Comparing against the centre of the whole pane is unreliable, because the
-            // resolved node is often a full-width row whose centre matches the pane's.
-            sideConfident = false;
-            const rowRect = el.getBoundingClientRect();
-            let bubbleEl = null;
-            const kids = Array.from(el.querySelectorAll('div'));
-            for (const k of kids) {
-              const r = k.getBoundingClientRect();
-              if (r.width > 40 && rowRect.width > 0 && r.width < rowRect.width * 0.92) {
-                bubbleEl = k;
-                break;
-              }
-            }
-            const bRect = (bubbleEl || el).getBoundingClientRect();
-            const leftGap = bRect.left - rowRect.left;
-            const rightGap = rowRect.right - bRect.right;
-            if (bRect.width > 0 && Math.abs(leftGap - rightGap) > 12) {
-              isOut = rightGap < leftGap;
-              sideConfident = true;
-            }
-          }
 
           // Extract exact time string & real timestamp.
           // NEVER default to Date.now(): that value changes on every poll, and any
@@ -600,22 +567,26 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
 
           // Strict Voice Note / Audio detection
           const hasAudioTag = !!el.querySelector('audio');
-          const hasPttButton = !!el.querySelector('[data-icon="audio-play"], [data-icon="audio-pause"], [data-icon="ptt-play"], [data-icon="ptt-pause"], [data-testid="audio-play"], [data-testid="ptt-play"], [data-icon="ptt-draft"]');
+          const hasPttButton = !!el.querySelector(
+            'button[aria-label*="Play" i], button[aria-label*="Pause" i], [data-icon="play"], [data-icon="pause"], [data-icon*="audio"], [data-icon*="ptt"], [data-testid*="audio"], [data-testid*="ptt"], [role="slider"], div[aria-label*="Voice" i], div[aria-label*="Audio" i], div[aria-label*="reproduzir" i]'
+          );
+          const hasRealSelectableText = !!el.querySelector('.selectable-text.copyable-text, span.selectable-text, span[data-lexical-text="true"]');
 
-          // If message contains an audio tag or PTT button, strip remaining audio player artifacts (e.g. ":02", "0:02", ":021×", "1×")
-          if ((hasAudioTag || hasPttButton) && body) {
-            const isAudioArtifactOnly =
-              /^(?::?\d{1,2}(?::\d{2})?|\d{1,2}:\d{2})?\s*(?:(?:1(?:\.5)?|2)\s*[xX\u00D7])?$/i.test(body) ||
-              /^(?:1(?:\.5)?|2)\s*[xX\u00D7]\s*(?::?\d{1,2}(?::\d{2})?)?$/i.test(body);
-            if (isAudioArtifactOnly) {
-              body = '';
+          // Check if body is duration-only (e.g. ":01", ":07", "0:05", "1:23")
+          const isDurationOnlyText = /^(?::?\d{1,2}(?::\d{2})?|\d{1,2}:\d{2})\s*(?:(?:1(?:\.5)?|2)\s*[xX\u00D7])?$/i.test(body);
+
+          let isVoice = false;
+          let audioDuration = '';
+
+          if ((hasAudioTag || hasPttButton || isDurationOnlyText) && (!hasRealSelectableText || isDurationOnlyText)) {
+            isVoice = true;
+            if (isDurationOnlyText) {
+              const rawDur = body.replace(/(?:^|\s)(?:1(?:\.5)?|2)\s*[xX\u00D7].*$/i, '').trim();
+              audioDuration = rawDur.startsWith(':') ? ('0' + rawDur) : rawDur;
             }
+            body = '🎤 Voice message';
           }
 
-          const hasRealText = Boolean(body && body.length > 0);
-          const isVoice = !hasRealText && (hasAudioTag || hasPttButton);
-
-          let audioDuration = '';
           let audioDataUrl = undefined;
           if (isVoice) {
             // 1. Try <audio> element's real duration
@@ -654,13 +625,9 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
               const spans = Array.from(searchRoot.querySelectorAll('span'));
               for (const sp of spans) {
                 const t = (sp.textContent || '').trim();
-                if (/^\d{1,2}:\d{2}$/.test(t)) {
-                  const parts = t.split(':').map(Number);
-                  if (parts[1] < 60 && !(parts[0] >= 1 && parts[0] <= 12 && parts[1] === 0 && !audioDuration)) {
-                    audioDuration = t;
-                    break;
-                  }
-                  if (!audioDuration) audioDuration = t;
+                if (/^\d{1,2}:\d{2}$/.test(t) || /^:\d{2}$/.test(t)) {
+                  audioDuration = t.startsWith(':') ? ('0' + t) : t;
+                  break;
                 }
               }
             }
@@ -669,7 +636,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
           }
 
           // Check for Images / Stickers (EXCLUDE voice notes, avatars, and icons)
-          const isSticker = !isVoice && !hasRealText && !!el.querySelector('img[data-testid="sticker-image"], div[data-icon="sticker"]');
+          const isSticker = !isVoice && !hasRealSelectableText && !!el.querySelector('img[data-testid="sticker-image"], div[data-icon="sticker"]');
           let isImage = false;
           let mediaUrl = undefined;
 
@@ -685,7 +652,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
             });
 
             const imgEl = candidateImgs[0] || (el.querySelector('[data-icon="status-v3-image"]') ? el.querySelector('img') : null);
-            if (imgEl && (!hasRealText || el.querySelector('[data-testid="image-thumb"], [data-icon="status-v3-image"]'))) {
+            if (imgEl && (!hasRealSelectableText || el.querySelector('[data-testid="image-thumb"], [data-icon="status-v3-image"]'))) {
               isImage = true;
               if (!skipMedia) {
                 if (fullId && typeof mediaStore[fullId] === 'string') {
@@ -774,8 +741,8 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
          let authorName = undefined;
          if (isOut) {
            authorName = 'You';
-         } else if (pre) {
-           const nameMatch = pre.match(/\\]\\s*([^\\]]+?):\\s*$/);
+         } else if (isGroupChat && pre) {
+           const nameMatch = pre.match(/\]\s*([^\]]+?):\s*$/);
            if (nameMatch && nameMatch[1] && nameMatch[1].trim().length < 40) {
              authorName = nameMatch[1].trim();
            }

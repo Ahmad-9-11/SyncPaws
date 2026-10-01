@@ -450,6 +450,40 @@ export class AppController {
     }
   }
 
+  async testAiProvider(providerId: string, prompt: string): Promise<{ ok: boolean; reply?: string; error?: string }> {
+    const provider = this.providerRegistry.get(providerId)
+    if (!provider) return { ok: false, error: 'Provider not found' }
+    const status = await provider.connect({ interactive: false })
+    if (status.state !== 'connected') {
+      return { ok: false, error: `Provider status: ${status.state} (${status.detail || ''})` }
+    }
+    try {
+      const conv = this.conversationStore.createConversation(`Test ${providerId}`)
+      const result = await provider.sendMessage({
+        context: {
+          conversationId: conv.id,
+          conversationTitle: conv.title,
+          targetProviderId: provider.id,
+          isHandoff: false,
+          userMessage: prompt,
+          importantDecisions: [],
+          longTermMemory: [],
+          projectContext: [],
+          preferences: [],
+          goals: [],
+          unresolvedQuestions: [],
+          summaries: [],
+          recentMessages: [],
+          estimatedTokens: 10
+        },
+        modelId: 'current'
+      })
+      return { ok: true, reply: result.content }
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  }
+
   async openChat(req: OpenChatRequest): Promise<void> {
     const adapter = await this.ensureAdapter(req.platformId)
     if (adapter) await adapter.openChat(req.chatId)

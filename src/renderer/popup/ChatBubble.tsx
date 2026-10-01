@@ -96,6 +96,18 @@ export const ChatBubble = memo(function ChatBubble({
 
   const styles = getBubbleStyles()
 
+  const isVoice =
+    message.type === 'voice' ||
+    message.text === '🎤 Voice message' ||
+    Boolean(message.audioDuration) ||
+    Boolean(message.text && (/^:?\d{1,2}:\d{2}$/.test(message.text.trim()) || /^:\d{2}$/.test(message.text.trim())))
+
+  const voiceDuration =
+    message.audioDuration ||
+    (message.text && (/^:?\d{1,2}:\d{2}$/.test(message.text.trim()) || /^:\d{2}$/.test(message.text.trim()))
+      ? (message.text.trim().startsWith(':') ? '0' + message.text.trim() : message.text.trim())
+      : '0:05')
+
   return (
     <div
       onMouseEnter={() => setShowActions(true)}
@@ -103,9 +115,9 @@ export const ChatBubble = memo(function ChatBubble({
       className={`group relative flex flex-col py-1 ${isOutgoing ? 'items-end' : 'items-start'}`}
     >
       {/* Sender Name for Incoming Messages in Groups / Threads */}
-      {!isOutgoing && message.senderName && (
+      {!isOutgoing && message.senderName && message.senderName !== contactName && message.senderName !== 'You' && (
         <span className={`px-2.5 pb-0.5 text-[11px] font-bold tracking-tight ${styles.authorNameColor}`}>
-          {message.senderName || contactName}
+          {message.senderName}
         </span>
       )}
 
@@ -152,10 +164,10 @@ export const ChatBubble = memo(function ChatBubble({
           )}
 
           {/* Voice Note Player (when type is voice) */}
-          {message.type === 'voice' || (message.type !== 'text' && message.text === '🎤 Voice message') ? (
+          {isVoice ? (
             <VoiceNotePlayer
               platformId={platformId}
-              duration={message.audioDuration || '0:18'}
+              duration={voiceDuration}
               isOutgoing={isOutgoing}
               waveform={message.audioWaveform}
               audioUrl={message.mediaUrl}

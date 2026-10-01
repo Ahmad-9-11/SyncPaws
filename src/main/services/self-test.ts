@@ -27,6 +27,8 @@ export interface SelfTestHost {
   search(query: string): Promise<SearchResult[]>
   recentContacts(limit: number): Promise<SearchResult[]>
   sendText(req: { targets: SendTarget[]; text: string }): Promise<SendResult[]>
+  getChatMessages?(req: { platformId: import('@shared/types').PlatformId; chatId: string; limit?: number }): Promise<import('@shared/types').ChatMessage[]>
+  testAiProvider?(providerId: string, prompt: string): Promise<{ ok: boolean; reply?: string; error?: string }>
 }
 
 /** How long to give the web apps to restore their sessions before querying. */
@@ -132,6 +134,41 @@ export async function runSelfTest(host: SelfTestHost): Promise<void> {
     }
 
     if (envFlag('SYNCPAWS_SELFTEST_SEND')) await sendToSelfChat(host, recents)
+
+    const targetName = envString('SYNCPAWS_TEST_TARGET')
+    if (targetName) {
+      log.info(`TEST_TARGET: searching for "${targetName}"...`)
+      const rows = await host.search(targetName)
+      const hit = rows.find((r) => r.platformId === 'whatsapp') || rows[0]
+      if (hit) {
+        log.info(`TEST_TARGET: sending test message to [${hit.platformId}] ${hit.name} (${hit.chatId})...`)
+        const [res] = await host.sendText({
+          targets: [{ platformId: hit.platformId, chatId: hit.chatId, name: hit.name }],
+          text: `Hello ${hit.name}, test from SyncPaws!`
+        })
+        log.info(`TEST_TARGET: send result: ${res?.ok ? 'SUCCESS' : res?.error || 'FAILED'}`)
+        if (host.getChatMessages) {
+          await new Promise((r) => setTimeout(r, 2000))
+          const msgs = await host.getChatMessages({ platformId: hit.platformId, chatId: hit.chatId, limit: 10 })
+          log.info(`TEST_TARGET: fetched ${msgs.length} messages for ${hit.name}:`)
+          msgs.forEach((m, idx) => {
+            log.info(`  [${idx + 1}] side=${m.isOutgoing ? 'RIGHT (out)' : 'LEFT (in)'} type=${m.type} sender=${m.senderName || 'none'} text=${JSON.stringify(m.text)}`)
+          })
+        }
+      } else {
+        log.warn(`TEST_TARGET: no contact found matching "${targetName}"`)
+      }
+    }
+
+    if (envFlag('SYNCPAWS_TEST_CHATGPT') && host.testAiProvider) {
+      log.info('TEST_CHATGPT: testing ChatGPT provider...')
+      const aiRes = await host.testAiProvider('chatgpt', 'Hello ChatGPT, respond with exactly: "SyncPaws ChatGPT integration verified."')
+      if (aiRes.ok) {
+        log.info(`TEST_CHATGPT: SUCCESS: ${aiRes.reply}`)
+      } else {
+        log.warn(`TEST_CHATGPT: RESULT: ${aiRes.error}`)
+      }
+    }
 
     log.info('=== self-test done ===')
   } catch (err) {

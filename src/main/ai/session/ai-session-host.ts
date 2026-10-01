@@ -61,15 +61,24 @@ export class AiSessionHost {
    */
   revealForLogin(providerId: string): void {
     const surface = this.ensureSurface(providerId)
-    const current = surface.getURL()
-    if (!current || current === 'about:blank' || current.includes('/login') || current.includes('reauth=1')) {
-      const defaultUrls: Record<string, string> = {
-        chatgpt: 'https://chatgpt.com/',
-        claude: 'https://claude.ai/login',
-        gemini: 'https://gemini.google.com/app'
-      }
-      const url = defaultUrls[providerId] || `https://${providerId}.com/`
-      void surface.loadURL(url)
+    const current = surface.getURL() || ''
+    const loginUrls: Record<string, string> = {
+      chatgpt: 'https://chatgpt.com/auth/login',
+      claude: 'https://claude.ai/login',
+      gemini: 'https://gemini.google.com/app'
+    }
+    const targetUrl = loginUrls[providerId] || `https://${providerId}.com/`
+
+    if (
+      !current ||
+      current === 'about:blank' ||
+      !current.includes(providerId) ||
+      current.includes('/login') ||
+      current.includes('reauth=1') ||
+      current === 'https://chatgpt.com/' ||
+      current === 'https://chatgpt.com'
+    ) {
+      void surface.loadURL(targetUrl)
     }
     this.host.reveal(providerId)
     this.startLoginWatcher(providerId)
@@ -89,17 +98,39 @@ export class AiSessionHost {
 
       const url = surface.getURL() || ''
       const urlLower = url.toLowerCase()
-      const hasStored = await this.hasStoredSession(providerId)
 
       const isLoginUrl =
         urlLower.includes('/login') ||
         urlLower.includes('/signin') ||
         urlLower.includes('/auth/login') ||
         urlLower.includes('reauth=1') ||
-        urlLower.includes('accounts.google.com')
+        urlLower.includes('accounts.google.com') ||
+        urlLower.includes('auth.openai.com') ||
+        urlLower.includes('auth0.openai.com') ||
+        urlLower.includes('appleid.apple.com') ||
+        urlLower.includes('login.live.com')
 
-      if (hasStored && url.length > 0 && !isLoginUrl) {
-        this.log.info(`[ai-session] detected successful login for ${providerId}: ${url}`)
+      // Check if user has REAL auth cookies
+      const hasStored = await this.hasStoredSession(providerId)
+
+      // Also check DOM in page to ensure they are on the actual logged-in app
+      let isDomLoggedIn = false
+      if (hasStored && !isLoginUrl) {
+        try {
+          isDomLoggedIn = await surface.executeJavaScript<boolean>(
+            `(() => {
+               // Check for user menu, profile button, or active composer without login button
+               const hasLoginBtn = !!document.querySelector('button[data-testid="login-button"], [data-testid="welcome-login-button"], a[href*="/login"]');
+               const hasUserMenu = !!document.querySelector('[data-testid="user-menu-button"], [data-testid="profile-button"], button[aria-label="User menu"], [aria-label*="Account" i]');
+               const hasComposer = !!document.querySelector('#prompt-textarea, textarea, div[contenteditable="true"]');
+               return Boolean(hasUserMenu || (hasComposer && !hasLoginBtn));
+             })()`
+          )
+        } catch {}
+      }
+
+      if (hasStored && isDomLoggedIn && !isLoginUrl) {
+        this.log.info(`[ai-session] detected verified login for ${providerId}: ${url}`)
         if (this.loginPollTimer) clearInterval(this.loginPollTimer)
         this.loginPollTimer = null
         this.onLoginDetected?.(providerId)
@@ -149,7 +180,38 @@ export class AiSessionHost {
   async hasStoredSession(providerId: string): Promise<boolean> {
     try {
       const cookies = await session.fromPartition(aiSessionPartition(providerId)).cookies.get({})
-      return cookies.length > 0
+      if (!cookies || cookies.length === 0) return false
+
+      if (providerId === 'chatgpt') {
+        return cookies.some(
+          (c) =>
+            c.name.includes('session-token') ||
+            c.name.includes('session_token') ||
+            c.name.includes('next-auth')
+        )
+      } else if (providerId === 'claude') {
+        return cookies.some(
+          (c) => c.name === 'sessionKey' || c.name.toLowerCase().includes('session')
+        )
+      } else if (providerId === 'gemini') {
+        return cookies.some(
+          (c) => c.name === 'SID' || c.name === 'HSID' || c.name.includes('PSID')
+        )
+      }
+
+      // Default: exclude Cloudflare / Google Analytics / tracking cookies
+      const nonTracking = cookies.filter((c) => {
+        const n = c.name.toLowerCase()
+        return (
+          !n.startsWith('__cf') &&
+          n !== 'cf_clearance' &&
+          n !== '_dd_s' &&
+          !n.startsWith('_ga') &&
+          !n.startsWith('ajs_') &&
+          n !== 'oai-did'
+        )
+      })
+      return nonTracking.length > 0
     } catch (err) {
       this.log.warn(`[ai-session] could not inspect stored session for ${providerId}: ${String(err)}`)
       return false

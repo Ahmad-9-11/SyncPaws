@@ -61,13 +61,12 @@ export const CHATGPT_DEFINITION: ProviderDefinition = {
       'div.markdown.prose'
     ],
     loggedIn: [
-      '#prompt-textarea',
-      'div#prompt-textarea',
       '[data-testid="profile-button"]',
       'button[data-testid="user-menu-button"]',
       'button[aria-label="User menu"]',
-      'form div[contenteditable="true"]',
-      'nav[aria-label="Chat history"]'
+      'nav[aria-label="Chat history"]',
+      'div[data-testid="personal-workspace-tab"]',
+      '[aria-label*="Account" i]'
     ],
     loggedOut: [
       '[data-testid="login-button"]',
