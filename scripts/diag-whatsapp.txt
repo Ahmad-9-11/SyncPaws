@@ -1,0 +1,42 @@
+
+==================== WHATSAPP ====================
+loaded, waiting 25s for boot/decrypt...
+url: https://web.whatsapp.com/
+title: WhatsApp
+  login markers (app expects one of these):
+    *    1  #pane-side
+    *    1  div[aria-label="Chat list"]
+         0  header [data-icon="menu"]
+    *    1  #app
+    *    1  [data-testid="chat-list"]
+    *    1  div[role="grid"]
+    *    1  #side
+    *    1  header [data-icon="new-chat-outline"]
+    *    1  [aria-label="Chats"]
+  logged-OUT markers:
+         0  canvas[aria-label*="Scan"]
+         0  [data-testid="qrcode"]
+         0  div[data-ref]
+         0  div[aria-label="Scan me!"]
+         0  canvas
+         0  [data-icon="intro-md-beta-logo-dark"]
+  chat rows:
+         0  #pane-side div[role="listitem"]
+         0  #pane-side [role="listitem"]
+         0  div[role="listitem"]
+    *   67  #pane-side div[role="row"]
+    *   67  [data-testid="cell-frame-container"]
+    *  201  #pane-side [role="gridcell"]
+  search box:
+         0  div[contenteditable="true"][data-tab="3"]
+         0  div[title="Search input textbox"]
+         0  [data-testid="chat-list-search"]
+         0  div[contenteditable="true"]
+         0  button[aria-label="Search or start a new chat"]
+         0  [aria-label="Search input textbox"]
+         0  div[contenteditable="true"][role="textbox"]
+
+  --- visible chat rows (0) ---
+
+  --- input test: whatsapp search box ---
+    element not found: null

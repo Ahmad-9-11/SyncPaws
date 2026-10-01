@@ -1,0 +1,189 @@
+/**
+ * App — the popup shell. Composes the search bar, an optional clipboard preview,
+ * the result list and the message composer into one floating card, and owns the
+ * keyboard model: arrows move the highlight, Escape dismisses, Enter in search
+ * drops focus into the composer, and Enter in the composer sends. Data flows
+ * through the Zustand store; the hooks here bind that store to the typed
+ * main-process bridge.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import type { SearchResult } from '@shared/types'
+import { useTheme } from '../shared/useTheme'
+import { usePopupStore } from './store'
+import { useAiStore } from './ai/store'
+import { useSearch, usePopupLifecycle, useAutoResize, useSend, useSendText } from './hooks'
+import { SearchBar } from './SearchBar'
+import { ClipboardBanner } from './ClipboardBanner'
+import { ResultList } from './ResultList'
+import { Composer } from './Composer'
+import { ChatModal } from './ChatModal'
+import { AiWorkspace } from './ai/AiWorkspace'
+
+export function App(): JSX.Element {
+  useTheme(window.syncpaws)
+
+  const [viewMode, setViewMode] = useState<'search' | 'ai'>(() => {
+    return (localStorage.getItem('syncpaws_active_tab') as 'search' | 'ai') || 'search'
+  })
+
+  const setMode = useCallback((mode: 'search' | 'ai') => {
+    setViewMode(mode)
+    localStorage.setItem('syncpaws_active_tab', mode)
+  }, [])
+
+  useEffect(() => {
+    const unsub = window.syncpaws.ai?.onOpenAiWorkspace?.(({ providerId }) => {
+      setMode('ai')
+      if (providerId) {
+        useAiStore.getState().setSelectedModel(providerId, 'current')
+      }
+    })
+    return unsub
+  }, [setMode])
+
+  const inputRef = useRef<HTMLInputElement>(null)
+  const composerRef = useRef<HTMLInputElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  const activeChat = usePopupStore((s) => s.activeChat)
+  const setActiveChat = usePopupStore((s) => s.setActiveChat)
+  const results = usePopupStore((s) => s.results)
+  const highlight = usePopupStore((s) => s.highlight)
+  const selected = usePopupStore((s) => s.selected)
+  const clipboardImage = usePopupStore((s) => s.clipboardImage)
+  const moveHighlight = usePopupStore((s) => s.moveHighlight)
+  const toggleSelect = usePopupStore((s) => s.toggleSelect)
+
+  const send = useSend()
+  const sendText = useSendText()
+
+  // Dragging support for search header
+  const isDraggingRef = useRef(false)
+  const dragStartPosRef = useRef({ x: 0, y: 0 })
+
+  const handleHeaderMouseDown = useCallback((e: MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('input, button, a')) return
+    isDraggingRef.current = true
+    dragStartPosRef.current = { x: e.screenX, y: e.screenY }
+
+    const onMouseMove = (ev: globalThis.MouseEvent): void => {
+      if (!isDraggingRef.current) return
+      const dx = ev.screenX - dragStartPosRef.current.x
+      const dy = ev.screenY - dragStartPosRef.current.y
+      if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+        dragStartPosRef.current = { x: ev.screenX, y: ev.screenY }
+        void window.syncpaws.movePopup(dx, dy)
+      }
+    }
+
+    const onMouseUp = (): void => {
+      isDraggingRef.current = false
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', onMouseUp)
+    }
+
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', onMouseUp)
+  }, [])
+
+  // On each (re)open: reset search query/selection while preserving open conversation if active.
+  const handleShown = useCallback(() => {
+    usePopupStore.getState().softReset()
+    requestAnimationFrame(() => inputRef.current?.focus())
+  }, [])
+
+  usePopupLifecycle(handleShown)
+  useSearch()
+  useAutoResize(panelRef)
+
+  // The explicit multi-select wins; otherwise fall back to the highlighted row
+  // so a single Enter still sends without an extra click.
+  const targets = useMemo<SearchResult[]>(() => {
+    if (selected.size > 0) return [...selected.values()]
+    const row = highlight >= 0 ? results[highlight] : undefined
+    return row ? [row] : []
+  }, [selected, highlight, results])
+
+  // The primary action. A typed message wins; with an empty draft but an armed
+  // image, the same gesture sends the image instead.
+  const handleSubmit = useCallback(() => {
+    if (targets.length === 0) return
+    const draft = usePopupStore.getState().draft.trim()
+    if (draft) void sendText(targets, draft)
+    else if (clipboardImage) void send(targets)
+  }, [targets, clipboardImage, send, sendText])
+
+  const handleOpen = useCallback((result: SearchResult) => {
+    void window.syncpaws.openChat({ platformId: result.platformId, chatId: result.chatId })
+    void window.syncpaws.closePopup()
+  }, [])
+
+  // Panel-level keys: navigation and dismissal.
+  const onKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLDivElement>) => {
+      switch (e.key) {
+        case 'ArrowDown':
+          e.preventDefault()
+          moveHighlight(1)
+          break
+        case 'ArrowUp':
+          e.preventDefault()
+          moveHighlight(-1)
+          break
+        case 'Escape':
+          e.preventDefault()
+          if (activeChat) setActiveChat(null)
+          else void window.syncpaws.closePopup()
+          break
+      }
+    },
+    [moveHighlight, activeChat, setActiveChat]
+  )
+
+  const focusComposer = useCallback(() => {
+    // If Enter pressed in search and there's a highlighted contact, open their Mini-Chat
+    if (highlight >= 0 && results[highlight]) {
+      setActiveChat(results[highlight])
+    } else {
+      composerRef.current?.focus()
+    }
+  }, [highlight, results, setActiveChat])
+
+  return (
+    // Transparent gutter so the card's drop shadow isn't clipped by the window.
+    <div ref={panelRef} className="inline-block p-2.5">
+      {viewMode === 'ai' ? (
+        <AiWorkspace
+          onBack={() => setMode('search')}
+          onClose={() => void window.syncpaws.closePopup()}
+        />
+      ) : activeChat ? (
+        <ChatModal
+          chat={activeChat}
+          onBack={() => setActiveChat(null)}
+          onClose={() => void window.syncpaws.closePopup()}
+        />
+      ) : (
+        <div
+          onKeyDown={onKeyDown}
+          className="flex w-[390px] flex-col overflow-hidden rounded-2xl bg-surface text-fg shadow-popup ring-1 ring-inset ring-line/60"
+        >
+          <div onMouseDown={handleHeaderMouseDown} className="cursor-move">
+            <SearchBar
+              ref={inputRef}
+              onEnter={focusComposer}
+              onOpenAi={() => setMode('ai')}
+            />
+          </div>
+          <ClipboardBanner />
+          <ResultList
+            onToggle={toggleSelect}
+            onSelectChat={(chat) => setActiveChat(chat)}
+            onOpen={handleOpen}
+          />
+          <Composer ref={composerRef} targets={targets} onSubmit={handleSubmit} />
+        </div>
+      )}
+    </div>
+  )
+}

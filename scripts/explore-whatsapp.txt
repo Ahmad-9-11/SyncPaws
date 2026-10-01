@@ -1,0 +1,124 @@
+#pane-side appeared after 16681 ms
+
+=== every <input> / <textarea> / contenteditable / role=textbox on the page ===
+  VISIBLE input[id="_r_a_"][role="textbox"][aria-label="Search or start a new chat"][placeholder="Search or start a new chat"][type="text"][data-tab="3"][dir="ltr"]{.html-input.xdj266r.x14z9mp}
+            in: div{.html-div.xdj266r.x14z9mp} > div{.html-div.xdj266r.x14z9mp} > input[id="_r_a_"][role="textbox"][aria-label="Search or start a new chat"][placeholder="Search or start a new chat"][type="text"][data-tab="3"][dir="ltr"]{.html-input.xdj266r.x14z9mp}
+  hidden  input[type="file"]
+            in: div[data-testid="intro-panel-empty-state-action-tile-group"]{.x78zum5.xl56j7k.x1f0uite} > div > input[type="file"]
+
+=== search entry points (buttons/labels containing "search") ===
+  button[aria-label="New chat"][type="button"][data-tab="2"]{.html-button.xdj266r.x14z9mp}
+  input[id="_r_a_"][role="textbox"][aria-label="Search or start a new chat"][placeholder="Search or start a new chat"][type="text"][data-tab="3"][dir="ltr"]{.html-input.xdj266r.x14z9mp}
+
+=== first 3 chat rows: full structure ===
+  ROW div[role="row"][data-testid="list-item-0"]{.x10l6tqk.xh8yej3.x1g42fcv}
+    innerText: Me jazz | Yesterday | Sticker
+    span[title]: [{"d":"span[title=\"Me jazz\"][dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","title":"Me jazz","text":"Me jazz"},{"d":"span[title=\"‪Sticker‬\"][data-testid=\"last-msg-status\"]{.x78zum5.x1cy8zhl}","title":"‪Sticker‬","text":"wds-ic-readwds-ic-stickerSticker"}]
+    imgs: ["https://pps.whatsapp.net/v/t61.24694-24/622948837_1661687914"]
+    clickable: ["div[role=\"gridcell\"]{.x1n2onr6}","div","div[role=\"gridcell\"]{.x6s0dn4.x78zum5.xggjnk3}","div[role=\"gridcell\"]{.xhslqc4.x1c4vz4f.x2lah0s}"]
+    spans: [{"d":"span[title=\"Me jazz\"][dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","text":"Me jazz"},{"d":"span{.x140p0ai.x1gufx9m.x1s928wv}","text":"Yesterday"},{"d":"span[title=\"‪Sticker‬\"][data-testid=\"last-msg-status\"]{.x78zum5.x1cy8zhl}","text":"wds-ic-readwds-ic-stickerSticker"},{"d":"span","text":"wds-ic-read"},{"d":"span","text":"wds-ic-sticker"},{"d":"span[dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","text":"Sticker"},{"d":"span","text":"ic-push-pin"},{"d":"span","text":"ic-push-pin"},{"d":"span","text":""},{"d":"span{.xtrg13t}","text":""}]
+
+  ROW div[role="row"][data-testid="list-item-1"]{.x10l6tqk.xh8yej3.x1g42fcv}
+    innerText: Umaima Bhai  | 11:46 AM | You reacted  to: |   | " | "
+    span[title]: [{"d":"span[title=\"Umaima Bhai 💪\"][dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","title":"Umaima Bhai 💪","text":"Umaima Bhai"},{"d":"span[title=\"‪😂😂‬\"][data-testid=\"last-msg-status\"]{.x78zum5.x1cy8zhl}","title":"‪😂😂‬","text":"You reacted  to: \"\""}]
+    imgs: ["https://pps.whatsapp.net/v/t61.24694-24/711669884_2147866585","data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALA","data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALA","data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALA","data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALA"]
+    clickable: ["div[role=\"gridcell\"]{.x1n2onr6}","div","div[role=\"gridcell\"]{.x6s0dn4.x78zum5.xggjnk3}","div[role=\"gridcell\"]{.xhslqc4.x1c4vz4f.x2lah0s}"]
+    spans: [{"d":"span[title=\"Umaima Bhai 💪\"][dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","text":"Umaima Bhai"},{"d":"span{.x140p0ai.x1gufx9m.x1s928wv}","text":"11:46 AM"},{"d":"span[title=\"‪😂😂‬\"][data-testid=\"last-msg-status\"]{.x78zum5.x1cy8zhl}","text":"You reacted  to: \"\""},{"d":"span","text":"You reacted  to:"},{"d":"span","text":""},{"d":"span[dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","text":"\""},{"d":"span","text":""},{"d":"span","text":""},{"d":"span{.xtrg13t}","text":""}]
+
+  ROW div[role="row"][data-testid="list-item-2"]{.x10l6tqk.xh8yej3.x1g42fcv}
+    innerText: N | Noaman (NFC) | 10:07 AM | .
+    span[title]: [{"d":"span[title=\"Noaman (NFC)\"][dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","title":"Noaman (NFC)","text":"Noaman (NFC)"},{"d":"span[title=\"‪.‬\"][data-testid=\"last-msg-status\"]{.x78zum5.x1cy8zhl}","title":"‪.‬","text":"."}]
+    imgs: []
+    clickable: ["div[role=\"gridcell\"]{.x1n2onr6}","div","div[role=\"gridcell\"]{.x6s0dn4.x78zum5.xggjnk3}","div[role=\"gridcell\"]{.xhslqc4.x1c4vz4f.x2lah0s}"]
+    spans: [{"d":"span[title=\"Noaman (NFC)\"][dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","text":"Noaman (NFC)"},{"d":"span{.x140p0ai.x1gufx9m.x1s928wv}","text":"10:07 AM"},{"d":"span[title=\"‪.‬\"][data-testid=\"last-msg-status\"]{.x78zum5.x1cy8zhl}","text":"."},{"d":"span[dir=\"auto\"]{.x1iyjqo2.x6ikm8r.x10wlt62}","text":"."},{"d":"span","text":""},{"d":"span","text":""},{"d":"span{.xtrg13t}","text":""}]
+
+
+=== how many chats are in the DOM, and can we scroll to load more? ===
+  {
+ "before": 67,
+ "after": 67,
+ "scrollHeight": 10269,
+ "clientHeight": 509,
+ "firstBatch": [
+  "Me jazz",
+  "‪Sticker‬",
+  "Umaima Bhai 💪"
+ ],
+ "afterBatch": [
+  "Loading…",
+  "Sports Gala football team 2k25",
+  "Loading…"
+ ],
+ "unionSize": 100
+}
+
+=== CDP typing test + live search for "Basitt" ===
+  target: {
+ "found": true,
+ "clicked": false,
+ "d": "input[id=\"_r_a_\"][role=\"textbox\"][aria-label=\"Search or start a new chat\"][placeholder=\"Search or start a new chat\"][type=\"text\"][data-tab=\"3\"][dir=\"ltr\"]{.html-input.xdj266r.x14z9mp}",
+ "p": "div{.html-div.xdj266r.x14z9mp} > div{.html-div.xdj266r.x14z9mp} > div{.html-div.xdj266r.x14z9mp} > input[id=\"_r_a_\"][role=\"textbox\"][aria-label=\"Search or start a new chat\"][placeholder=\"Search or start a new chat\"][type=\"text\"][data-tab=\"3\"][dir=\"ltr\"]{.html-input.xdj266r.x14z9mp}",
+ "editable": false,
+ "activeMatches": true,
+ "hasFocus": false
+}
+  after typing: {
+ "fieldValue": "Basitt",
+ "rowCount": 21,
+ "rows": [
+  {
+   "title": null,
+   "text": "Chats"
+  },
+  {
+   "title": "Basit",
+   "text": "Basit"
+  },
+  {
+   "title": "Basit Whatsapp",
+   "text": "Basit Whatsapp | 5/25/2026 | okay"
+  },
+  {
+   "title": null,
+   "text": "Contacts"
+  },
+  {
+   "title": "Basit's Bro",
+   "text": "B | Basit's Bro"
+  },
+  {
+   "title": null,
+   "text": "Groups in common"
+  },
+  {
+   "title": "2k23-BSSE M",
+   "text": "2k23-BSSE M | 8/14/2026 | Basit & Basit Whatsapp are also in this group"
+  },
+  {
+   "title": "Entresaddlship",
+   "text": "Entresaddlship | 4/12/2025 | Basit & Basit Whatsapp are also in this group"
+  },
+  {
+   "title": "Insaaf Group",
+   "text": "Insaaf Group | Saturday | Basit is also in this group"
+  },
+  {
+   "title": "NFC-BSSE Boys Group",
+   "text": "NFC-BSSE Boys Group | 7/24/2026 | Basit Whatsapp is also in this group"
+  }
+ ]
+}
+
+=== open top hit, dump composer ===
+  {
+  "ok": true,
+  "openedChat": null,
+  "fields": [
+    {
+      "d": "input[id=\"_r_a_\"][role=\"textbox\"][type=\"text\"][data-tab=\"3\"][dir=\"ltr\"]{.html-input.xdj266r.x14z9mp}",
+      "p": "div{.html-div.xdj266r.x14z9mp} > div{.html-div.xdj266r.x14z9mp} > div{.html-div.xdj266r.x14z9mp} > input[id=\"_r_a_\"][role=\"textbox\"][type=\"text\"][data-tab=\"3\"][dir=\"ltr\"]{.html-input.xdj266r.x14z9mp}"
+    }
+  ],
+  "sendIcons": []
+}
+  composer focus: {"found":false}

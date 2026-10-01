@@ -1,0 +1,11 @@
+WHAT_IS_IT
+I built SyncPaws as a desktop tray app for quickly sending messages to anyone. You just hit a shortcut, type a name, and it sends your message or image straight to WhatsApp, Instagram, or Telegram. It even has an animated cat mascot that watches your cursor, it looks cute and fun.
+
+TECH_STACK
+I built the desktop app using Electron, React, and TypeScript, with Vite powering the build. I used Tailwind for styling and Zustand for state. Under the hood, it drives isolated web sessions so your logins stay private and secure.
+
+HARDEST_PART
+The trickiest part was driving multiple chat apps quietly in the background. If a platform updates its layout, things can break fast. So I built resilient scraper adapters with fallback selectors and merged fuzzy contact names across all platforms.
+
+ONE_LINER
+It's a desktop app that lets you search contacts and send messages across all your messaging apps with a single shortcut.

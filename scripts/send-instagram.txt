@@ -1,0 +1,23 @@
+thread: {"id":"340282366841710301244276228391014614904","title":"几ㄖ卂爪卂几 卂ㄚㄩ乃"}
+url now: https://www.instagram.com/direct/t/18044382221527928
+  {
+ "candidates": {
+  "div[contenteditable=\"true\"][role=\"textbox\"]": "div[role=\"textbox\"][aria-placeholder=\"Message...\"][contenteditable=\"true\"]",
+  "div[aria-label=\"Message\"]": null,
+  "textarea[placeholder=\"Message...\"]": null,
+  "div[contenteditable=\"true\"]": "div[role=\"textbox\"][aria-placeholder=\"Message...\"][contenteditable=\"true\"]",
+  "[aria-describedby]": "span"
+ },
+ "allEditables": [
+  "div[role=\"textbox\"][aria-placeholder=\"Message...\"][contenteditable=\"true\"]"
+ ],
+ "sendish": []
+}
+  composer focus: {"found":true,"d":"div[role=\"textbox\"][aria-placeholder=\"Message...\"][contenteditable=\"true\"]","editable":true,"active":true,"hasFocus":false}
+  >>> CDP typed into IG composer: {
+ "text": "syncpaws probe 12345",
+ "sendButtonsNow": [
+  "div[role=\"button\"][aria-label=\"Send\"]"
+ ]
+}
+  composer after clear: ""

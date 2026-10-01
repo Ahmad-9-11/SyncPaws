@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build output
+out/
+dist/
+*.tsbuildinfo
+
+# Generated icon rasters — reproducible from the source SVG in
+# scripts/lib/cat-art.ts via `npm run assets:icons` (the package scripts run it
+# automatically). The vector source is committed; the rasters are not.
+/assets/icons/
+/resources/
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Env / local
+.env
+.env.local
+*.local
+
+# Logs
+*.log
+npm-debug.log*
+.eslintcache
+
+# Test coverage
+coverage/
+
+# Local backups of platform login sessions (contains real credentials)
+.session-backup/

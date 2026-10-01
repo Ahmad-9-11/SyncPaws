@@ -1,0 +1,28 @@
+chat list ready
+search hits: [{"i":1,"title":"Basit","y":243,"x":312,"h":76},{"i":2,"title":"Basit Whatsapp","y":319,"x":312,"h":76},{"i":4,"title":"Basit's Bro","y":439,"x":312,"h":76},{"i":6,"title":"2k23-BSSE M","y":559,"x":312,"h":76},{"i":7,"title":"Entresaddlship","y":635,"x":312,"h":76},{"i":8,"title":"Insaaf Group","y":711,"x":312,"h":76},{"i":9,"title":"NFC-BSSE Boys Group","y":787,"x":312,"h":76},{"i":10,"title":"Batman 🦇","y":863,"x":312,"h":76},{"i":11,"title":"Software Engineering B | Group 2 | Entrepreneurship","y":939,"x":312,"h":76},{"i":12,"title":"2k23-BSSE-B \"Quran\"","y":1015,"x":312,"h":76},{"i":13,"title":"OOP - SE","y":1091,"x":312,"h":76},{"i":14,"title":"Eng Presentation ","y":1167,"x":312,"h":76},{"i":15,"title":"COD","y":1243,"x":312,"h":76},{"i":16,"title":"OOP","y":1319,"x":312,"h":76},{"i":17,"title":"Trash talk","y":1395,"x":312,"h":76},{"i":18,"title":"Duh","y":1471,"x":312,"h":76},{"i":19,"title":"Financial Accounting","y":1547,"x":312,"h":76},{"i":20,"title":"Donkey son 🌚😂","y":1623,"x":312,"h":76},{"i":22,"title":"Noaman (NFC)","y":1743,"x":312,"h":76},{"i":23,"title":"Basit","y":1819,"x":312,"h":76},{"i":24,"title":"Basit","y":1895,"x":312,"h":76},{"i":25,"title":"Noaman (NFC)","y":1971,"x":312,"h":76},{"i":26,"title":"Ali Asad (Ghaddar)","y":2047,"x":312,"h":76},{"i":27,"title":"Ali Asad (Ghaddar)","y":2123,"x":312,"h":76},{"i":28,"title":"Maaz (NFC)","y":2199,"x":312,"h":76},{"i":29,"title":"Maaz (NFC)","y":2275,"x":312,"h":76},{"i":30,"title":"Batman 🦇","y":2351,"x":312,"h":76},{"i":31,"title":"Batman 🦇","y":2427,"x":312,"h":76},{"i":32,"title":"Noaman (NFC)","y":2503,"x":312,"h":76},{"i":33,"title":"Noaman (NFC)","y":2579,"x":312,"h":76},{"i":34,"title":"Noaman (NFC)","y":2655,"x":312,"h":76},{"i":35,"title":"Noaman (NFC)","y":2731,"x":312,"h":76},{"i":36,"title":"Mohib","y":2807,"x":312,"h":76},{"i":37,"title":"Maaz (NFC)","y":2883,"x":312,"h":76},{"i":38,"title":"Maaz (NFC)","y":2959,"x":312,"h":76}]
+targeting row {"i":1,"title":"Basit","y":243,"x":312,"h":76}
+  strategy "row.click()": ran=true -> {"open":false,"composer":"null","header":null,"mainPresent":false}
+  strategy "title span .click()": ran=true -> {"open":false,"composer":"null","header":null,"mainPresent":false}
+  strategy "synthetic pointer+mouse sequence on row": ran=true -> {"open":false,"composer":"null","header":null,"mainPresent":false}
+  strategy "CDP dispatchMouseEvent at (312,243)"
+    -> {"open":true,"composer":"div[role=\"textbox\"][aria-label=\"Type a message to Basit\"][aria-placeholder=\"Type a message\"][data-tab=\"10\"][data-testid=\"conversation-compose-box-input\"][contenteditable=\"true\"]","header":"click here for contact info","mainPresent":true}
+
+*** OPENED via cdp mouse -> chat "click here for contact info"
+  composer candidates: {
+ "#main footer div[contenteditable=\"true\"]": "div[role=\"textbox\"][aria-label=\"Type a message to Basit\"][aria-placeholder=\"Type a message\"][data-tab=\"10\"][data-testid=\"conversation-compose-box-input\"][contenteditable=\"true\"]",
+ "footer div[contenteditable=\"true\"]": "div[role=\"textbox\"][aria-label=\"Type a message to Basit\"][aria-placeholder=\"Type a message\"][data-tab=\"10\"][data-testid=\"conversation-compose-box-input\"][contenteditable=\"true\"]",
+ "div[contenteditable=\"true\"][role=\"textbox\"]": "div[role=\"textbox\"][aria-label=\"Type a message to Basit\"][aria-placeholder=\"Type a message\"][data-tab=\"10\"][data-testid=\"conversation-compose-box-input\"][contenteditable=\"true\"]",
+ "[aria-placeholder=\"Type a message\"]": "div[role=\"textbox\"][aria-label=\"Type a message to Basit\"][aria-placeholder=\"Type a message\"][data-tab=\"10\"][data-testid=\"conversation-compose-box-input\"][contenteditable=\"true\"]",
+ "[aria-label=\"Type a message\"]": null,
+ "#main div[contenteditable=\"true\"]": "div[role=\"textbox\"][aria-label=\"Type a message to Basit\"][aria-placeholder=\"Type a message\"][data-tab=\"10\"][data-testid=\"conversation-compose-box-input\"][contenteditable=\"true\"]"
+}
+  send buttons (before typing): []
+  composer focus: {"found":true,"d":"div[role=\"textbox\"][aria-label=\"Type a message to Basit\"][aria-placeholder=\"Type a message\"][data-tab=\"10\"][data-testid=\"conversation-compose-box-input\"][contenteditable=\"true\"]","active":true,"hasFocus":true}
+  >>> CDP typed into composer: {
+ "text": "syncpaws probe 12345",
+ "sendButtonsNow": [
+  "button[aria-label=\"Send\"][type=\"button\"][data-tab=\"11\"]",
+  "span[data-testid=\"wds-ic-send-filled\"][data-icon=\"wds-ic-send-filled\"]"
+ ]
+}
+  composer after clear: ""

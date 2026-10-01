@@ -1,0 +1,134 @@
+/**
+ * theme.css — the semantic colour layer + global base styles for all three
+ * renderers. Tailwind's `surface/fg/line/accent` tokens resolve to the
+ * `--sp-*` custom properties defined here, so switching `data-theme` on <html>
+ * flips the whole UI between the light and dark palettes from Design.md.
+ *
+ * Channels are stored as space-separated RGB triplets so Tailwind's
+ * `rgb(var(--sp-x) / <alpha-value>)` can apply opacity.
+ */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* ---- Light (default): white / parchment canvas, ink text, Action Blue ---- */
+  --sp-surface: 255 255 255; /* canvas #ffffff */
+  --sp-surface-2: 245 245 247; /* parchment #f5f5f7 */
+  --sp-surface-3: 250 250 252; /* pearl #fafafc */
+  --sp-fg: 29 29 31; /* ink #1d1d1f */
+  --sp-fg-muted: 122 122 122; /* ink-muted-48 #7a7a7a */
+  --sp-fg-subtle: 160 160 167; /* softer meta text */
+  --sp-line: 224 224 224; /* hairline #e0e0e0 */
+  --sp-accent: 0 102 204; /* Action Blue #0066cc */
+
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  /* ---- Dark: near-black tiles, parchment-white text, Sky Link Blue ---- */
+  --sp-surface: 29 29 31; /* panel #1d1d1f */
+  --sp-surface-2: 39 39 41; /* tile-1 #272729 */
+  --sp-surface-3: 42 42 44; /* tile-2 #2a2a2c */
+  --sp-fg: 245 245 247; /* body-on-dark, softened */
+  --sp-fg-muted: 160 160 165; /* #a1a1a6 */
+  --sp-fg-subtle: 110 110 115; /* #6e6e73 */
+  --sp-line: 58 58 60; /* divider-on-dark #3a3a3c */
+  --sp-accent: 41 151 255; /* Sky Link Blue #2997ff */
+
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    /* Nothing in a desktop chrome UI should be text-selectable by default; the
+       search input re-enables it for itself. */
+    -webkit-user-select: none;
+    user-select: none;
+    box-sizing: border-box;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  input,
+  textarea {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  /* The popup lives in a transparent, frameless window: the body must stay
+     see-through so the app can draw its own rounded, shadowed panel. */
+  .sp-popup-body {
+    background: transparent;
+    overflow: hidden;
+  }
+
+  /* Settings is a normal opaque app window. */
+  .sp-settings-body {
+    background: rgb(var(--sp-surface-2));
+    color: rgb(var(--sp-fg));
+    overflow: hidden;
+  }
+
+  /* The mascot window is fully transparent and never scrolls. */
+  .sp-mascot-body {
+    background: transparent;
+    overflow: hidden;
+  }
+
+  /* Global sleek scrollbar styling to prevent Windows ugly chunky scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background-color: rgba(130, 130, 130, 0.25);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(130, 130, 130, 0.45);
+  }
+}
+
+@layer utilities {
+  /* Region used to drag frameless windows (settings header). */
+  .sp-drag {
+    -webkit-app-region: drag;
+  }
+  .sp-no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  /* Slim, theme-aware scrollbar for the result/list panes. */
+  .sp-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--sp-line)) transparent;
+    overflow-x: hidden;
+  }
+  .sp-scroll::-webkit-scrollbar {
+    width: 6px;
+  }
+  .sp-scroll::-webkit-scrollbar-thumb {
+    background-color: rgb(var(--sp-line));
+    border-radius: 9999px;
+  }
+  .sp-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}

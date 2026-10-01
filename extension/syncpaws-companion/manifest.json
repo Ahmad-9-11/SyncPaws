@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "SyncPaws AI Companion",
+  "version": "1.1.0",
+  "description": "Seamlessly links your Google Chrome AI sessions (ChatGPT, Claude, Gemini) to SyncPaws desktop app.",
+  "permissions": [
+    "cookies",
+    "activeTab",
+    "storage"
+  ],
+  "host_permissions": [
+    "*://*.chatgpt.com/*",
+    "*://*.openai.com/*",
+    "*://*.claude.ai/*",
+    "*://*.anthropic.com/*",
+    "*://*.google.com/*",
+    "*://gemini.google.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SyncPaws Companion"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1:49210/*", "http://localhost:49210/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://*.chatgpt.com/*",
+        "*://*.claude.ai/*",
+        "*://gemini.google.com/*"
+      ],
+      "js": ["ai-sync.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

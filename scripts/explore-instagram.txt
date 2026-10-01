@@ -1,0 +1,201 @@
+url: https://www.instagram.com/direct/inbox/
+
+=== inbox thread rows: structure ===
+
+=== topsearch API (name + handle) ===
+  "nomiherex00" -> {"n":1,"users":[{"username":"nomiherex00","full_name":"几ㄖ卂爪卂几 卂ㄚㄩ乃","pk":"45726991927","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"}]}
+  "sweatheard" -> {"n":5,"users":[{"username":"sz_khans_123","full_name":"@urr.Sweatheart 🌺🕊️🫀","pk":"72512503976","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"},{"username":"sweatheart_of_sin","full_name":"— ᴍ ᴀ ʜ ᴀ —","pk":"67379294999","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"},{"username":"magnet467","full_name":"Sweatheart❤️","pk":"44276733401","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"},{"username":"anvi_singh__173","full_name":"@sweat_heart_❤️849","pk":"75536710088","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"}]}
+  "basitt" -> {"n":5,"users":[{"username":"basitt.bhatti","full_name":"Abdul Basit Bhatti","pk":"45075935268","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"},{"username":"basittali","full_name":"Basit Ali","pk":"1808564892","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"},{"username":"syedbasit_12","full_name":"-basit","pk":"44194926463","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"},{"username":"basittraders111","full_name":"Basit Traders","pk":"61255432665","pic":"https://instagram.fmux2-1.fna.fbcdn.net/"}]}
+
+=== inbox API (threads with usernames) ===
+  {
+ "n": 20,
+ "threads": [
+  {
+   "id": "340282366841710301244276228391014614904",
+   "title": "几ㄖ卂爪卂几 卂ㄚㄩ乃",
+   "users": [
+    "nomiherex00/几ㄖ卂爪卂几 卂ㄚㄩ乃"
+   ],
+   "ts": 1787543925735000,
+   "unread": 0
+  },
+  {
+   "id": "340282366841710301244276203703828886266",
+   "title": "H",
+   "users": [
+    "genosvortex/H"
+   ],
+   "ts": 1787531386027000,
+   "unread": 1
+  },
+  {
+   "id": "340282366841710301244260171956248791252",
+   "title": "タルハ",
+   "users": [
+    "definitely__human/タルハ"
+   ],
+   "ts": 1787511261410000,
+   "unread": 0
+  },
+  {
+   "id": "340282366841710301244259345530865721150",
+   "title": "_penguin._.11",
+   "users": [
+    "_penguin._.11/_penguin._.11"
+   ],
+   "ts": 1787510762329000,
+   "unread": 1
+  },
+  {
+   "id": "340282366841710301244276192297174917090",
+   "title": "Shahmeer",
+   "users": [
+    "shahmeernasir._/Shahmeer"
+   ],
+   "ts": 1787502680054000,
+   "unread": 1
+  },
+  {
+   "id": "340282366841710301244276073375579517857",
+   "title": "Simra<3",
+   "users": [
+    "simraa_rizwann/Simra<3"
+   ],
+   "ts": 1787491570432000,
+   "unread": 0
+  },
+  {
+   "id": "340282366841710301244259475831049211848",
+   "title": "Ans Awan",
+   "users": [
+    "ans.awan.165/Ans Awan"
+   ],
+   "ts": 1787487180509000,
+   "unread": 0
+  },
+  {
+   "id": "340282366841710301244276083508820446464",
+   "title": "‎انس‎",
+   "users": [
+    "anasthatic_/انس"
+   ],
+   "ts": 1787486879672000,
+   "unread": 0
+  },
+  {
+   "id": "340282366841710301244276185351988976898",
+   "title": "Shahmir Shoaib",
+   "users": [
+    "shahmir_shoaib2005/Shahmir Shoaib"
+   ],
+   "ts": 1787484843305000,
+   "unread": 0
+  },
+  {
+   "id": "340282366841710301244276265250694357639",
+   "title": "‎ملک معاذ علی بھٹہ‎",
+   "users": [
+    "maazali_4/ملک معاذ علی بھٹہ"
+   ],
+   "ts": 1787411051890000,
+   "unread": 1
+  }
+ ]
+}
+
+=== new-message picker: structure ===
+  {
+ "found": true,
+ "inputs": [
+  {
+   "d": "input[placeholder=\"Search\"][type=\"text\"][name=\"searchInput\"]{.x5ur3kl.x6usi7g.x1bs97v6}",
+   "p": "div{.html-div.xdj266r.x14z9mp} > label{.x6s0dn4.x5ur3kl.x6usi7g} > input[placeholder=\"Search\"][type=\"text\"][name=\"searchInput\"]{.x5ur3kl.x6usi7g.x1bs97v6}"
+  },
+  {
+   "d": "input[id=\"_r_s_\"][placeholder=\"Search...\"][type=\"text\"][name=\"queryBox\"]{.x5ur3kl.x6usi7g.x1bs97v6}",
+   "p": "div{.html-div.xdj266r.x14z9mp} > div{.html-div.xdj266r.x14z9mp} > input[id=\"_r_s_\"][placeholder=\"Search...\"][type=\"text\"][name=\"queryBox\"]{.x5ur3kl.x6usi7g.x1bs97v6}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  },
+  {
+   "d": "input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}",
+   "p": "label{.x6s0dn4.x78zum5.x1n2onr6} > div[role=\"none\"]{.x9f619.x1ja2u2z.x1n2onr6} > input[aria-label=\"Radio selection\"][type=\"checkbox\"][name=\"IGDRecipientContactSearchResultCheckbox\"][dir=\"ltr\"]{.x1i10hfl.x9f619.xggy1nq}"
+  }
+ ],
+ "dialog": "div[role=\"dialog\"][aria-label=\"New message\"]{.x1ja2u2z.x1afcbsf.x1a2a7pz}"
+}

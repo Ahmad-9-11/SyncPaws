@@ -1,0 +1,56 @@
+appId: com.syncpaws.app
+productName: SyncPaws
+copyright: Copyright © 2026 SyncPaws
+
+# electron-vite emits the compiled app into ./out; ship that plus package.json.
+directories:
+  buildResources: build
+  output: dist
+
+files:
+  - out/**/*
+  - package.json
+
+# Runtime, non-code assets (tray glyphs) live under resources/ and are resolved
+# via process.resourcesPath at runtime (see src/main/paths.ts). extraResources
+# copies them next to the packaged app so that lookup succeeds. They are
+# generated from the source SVG by `npm run assets:icons`, which the package
+# scripts run automatically. See the README for the naming convention.
+extraResources:
+  - from: resources
+    to: resources
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/icons/app.ico
+  artifactName: ${productName}-${version}-${arch}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: SyncPaws
+
+mac:
+  category: public.app-category.productivity
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  icon: assets/icons/app.icns
+  # The mascot / tray art is a monochrome template image on macOS so the OS can
+  # invert it for light/dark menu bars automatically.
+  hardenedRuntime: true
+  gatekeeperAssess: false
+
+dmg:
+  title: ${productName} ${version}
+
+# Keep native modules (sharp is dev-only; nothing native ships at runtime).
+npmRebuild: false

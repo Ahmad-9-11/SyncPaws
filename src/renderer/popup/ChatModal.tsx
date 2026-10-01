@@ -1,0 +1,1283 @@
+/**
+ * ChatModal — The High-Fidelity, Platform-Authentic Mini-Chat View.
+ *
+ * Implements pixel-perfect platform themes (WhatsApp wallpaper & emerald tails,
+ * Instagram sunset gradient & pill bubbles, Telegram sky blue), full quoted-reply
+ * workflow (click reply -> quoted draft bar -> contextual dispatch), interactive
+ * voice notes with soundwave visualizers, quick reactions, and drag support.
+ */
+import { useCallback, useEffect, useRef, useState, useMemo, type MouseEvent } from 'react'
+import type { ChatMessage, PlatformId, QuotedMessage, SearchResult } from '@shared/types'
+import { Avatar } from '../shared/Avatar'
+import { PlatformIcon } from '../shared/PlatformIcon'
+import {
+  SendIcon,
+  SpinnerIcon,
+  OpenIcon,
+  CloseIcon,
+  ImageIcon,
+  MicIcon,
+  SmileIcon,
+  ChevronDownIcon,
+  SearchIcon,
+  ArrowBackIcon
+} from '../shared/icons'
+import { usePopupStore } from './store'
+import { ChatBubble } from './ChatBubble'
+import { QuotedReplyBanner } from './QuotedReplyBanner'
+
+interface ChatModalProps {
+  chat: SearchResult
+  onBack: () => void
+  onClose: () => void
+}
+
+/** Platform specific color palettes and wallpaper patterns for the chat theme. */
+const THEME_BY_PLATFORM: Record<
+  PlatformId,
+  {
+    headerGlow: string
+    headerBorder: string
+    badgeBg: string
+    chatBgDark: string
+    chatBgLight: string
+    wallpaperClass: string
+    accentColor: string
+    platformName: string
+    composerBorder: string
+  }
+> = {
+  whatsapp: {
+    headerGlow: 'from-emerald-600/20 via-emerald-600/5 to-transparent',
+    headerBorder: 'border-emerald-500/25',
+    badgeBg: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
+    chatBgDark: 'bg-[#0b141a]',
+    chatBgLight: 'bg-[#efeae2]',
+    wallpaperClass: 'sp-wa-wallpaper',
+    accentColor: '#00a884',
+    platformName: 'WhatsApp',
+    composerBorder: 'focus-within:border-[#00a884]'
+  },
+  instagram: {
+    headerGlow: 'from-purple-600/20 via-pink-600/10 to-transparent',
+    headerBorder: 'border-pink-500/25',
+    badgeBg: 'bg-pink-500/15 text-pink-600 dark:text-pink-400 border-pink-500/25',
+    chatBgDark: 'bg-[#000000]',
+    chatBgLight: 'bg-[#ffffff]',
+    wallpaperClass: '',
+    accentColor: '#e1306c',
+    platformName: 'Instagram',
+    composerBorder: 'focus-within:border-pink-500'
+  },
+  telegram: {
+    headerGlow: 'from-sky-600/20 via-sky-600/5 to-transparent',
+    headerBorder: 'border-sky-500/25',
+    badgeBg: 'bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/25',
+    chatBgDark: 'bg-[#0e1621]',
+    chatBgLight: 'bg-[#e5edf3]',
+    wallpaperClass: '',
+    accentColor: '#3390ec',
+    platformName: 'Telegram',
+    composerBorder: 'focus-within:border-sky-500'
+  },
+  discord: {
+    headerGlow: 'from-indigo-600/20 via-indigo-600/5 to-transparent',
+    headerBorder: 'border-indigo-500/25',
+    badgeBg: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/25',
+    chatBgDark: 'bg-[#313338]',
+    chatBgLight: 'bg-[#f2f3f5]',
+    wallpaperClass: '',
+    accentColor: '#5865F2',
+    platformName: 'Discord',
+    composerBorder: 'focus-within:border-indigo-500'
+  },
+  slack: {
+    headerGlow: 'from-amber-600/20 via-amber-600/5 to-transparent',
+    headerBorder: 'border-amber-500/25',
+    badgeBg: 'bg-amber-500/15 text-amber-500 border-amber-500/25',
+    chatBgDark: 'bg-[#1a1d21]',
+    chatBgLight: 'bg-[#ffffff]',
+    wallpaperClass: '',
+    accentColor: '#4A154B',
+    platformName: 'Slack',
+    composerBorder: 'focus-within:border-amber-500'
+  }
+}
+
+// Module-level in-memory message cache for instantaneous 0ms conversation opening
+const localThreadCache = new Map<string, ChatMessage[]>()
+// Module-level audio URL cache so recorded voice notes always remain playable
+const localAudioMap = new Map<string, { url: string; dataUrl: string; duration: string; timestamp: number }>()
+// Module-level media URL cache to preserve image thumbnails seamlessly across background polls
+const localMediaMap = new Map<string, string>()
+
+function getInitialCachedMessages(cacheKey: string): ChatMessage[] {
+  if (localThreadCache.has(cacheKey)) {
+    const cached = localThreadCache.get(cacheKey)!
+    for (const m of cached) {
+      if (m.mediaUrl) localMediaMap.set(m.id, m.mediaUrl)
+    }
+    return cached
+  }
+  try {
+    const raw = localStorage.getItem(`syncpaws_tc_${cacheKey}`) || sessionStorage.getItem(`syncpaws_tc_${cacheKey}`)
+    if (raw) {
+      const parsed = JSON.parse(raw) as ChatMessage[]
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        for (const m of parsed) {
+          if (m.mediaUrl) localMediaMap.set(m.id, m.mediaUrl)
+        }
+        localThreadCache.set(cacheKey, parsed)
+        return parsed
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return []
+}
+
+function setCachedMessages(cacheKey: string, msgs: ChatMessage[]): void {
+  localThreadCache.set(cacheKey, msgs)
+  for (const m of msgs) {
+    if (m.mediaUrl) localMediaMap.set(m.id, m.mediaUrl)
+  }
+  try {
+    localStorage.setItem(`syncpaws_tc_${cacheKey}`, JSON.stringify(msgs.slice(-80)))
+    sessionStorage.setItem(`syncpaws_tc_${cacheKey}`, JSON.stringify(msgs.slice(-80)))
+  } catch {
+    // ignore
+  }
+}
+
+// Quick reaction emoji list
+const QUICK_EMOJIS = ['❤️', '👍', '😂', '🔥', '😮', '👏', '🙏', '💯']
+
+/**
+ * How long an already-dispatched optimistic bubble stays on screen while waiting for
+ * the platform DOM to echo it back. Long enough to cover a slow web client, short
+ * enough that a text mismatch cannot leave a permanent duplicate.
+ */
+const RECONCILE_GRACE_MS = 12_000
+
+/** How far back in the thread an echo of a just-sent message could plausibly be. */
+const ECHO_SEARCH_WINDOW = 12
+
+/** Exact text equality for reconciliation, tolerant of whitespace and trailing time badges. */
+function isSameMessageText(a: string, b: string): boolean {
+  const normalize = (s: string): string =>
+    (s || '')
+      .replace(/(?:[\s\u00A0\u202F]|\b)?\d{1,2}:\d{2}(?:[\s\u00A0\u202F]*[AP]M)?\s*$/i, '')
+      .replace(/(?:[\s\u00A0\u202F]|\b)?\d{1,2}[\s\u00A0\u202F]*[AP]M\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  const left = normalize(a)
+  return left.length > 0 && left === normalize(b)
+}
+
+export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Element {
+  const cacheKey = `${chat.platformId}:${chat.chatId}`
+
+  /**
+   * Read the thread cache exactly once per mount. Reading it on every render made
+   * `loadMessages` change identity as messages arrived, which tore down and rebuilt
+   * the 1.2s poll interval — and every restart fired another pair of forced scrolls.
+   */
+  const initialCachedRef = useRef<ChatMessage[] | null>(null)
+  if (initialCachedRef.current === null) {
+    initialCachedRef.current = getInitialCachedMessages(cacheKey)
+  }
+  const initialCached = initialCachedRef.current
+
+  const [messages, setMessages] = useState<ChatMessage[]>(initialCached)
+  const [loading, setLoading] = useState(initialCached.length === 0)
+  const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const [replyingTo, setReplyingTo] = useState<QuotedMessage | null>(null)
+  const [showScrollBottom, setShowScrollBottom] = useState(false)
+  const [searchFilter, setSearchFilter] = useState('')
+  const [showSearch, setShowSearch] = useState(false)
+  const [showEmojiTray, setShowEmojiTray] = useState(false)
+  const [fullscreenImage, setFullscreenImage] = useState<string | null>(null)
+  const [imageZoom, setImageZoom] = useState(1)
+  const [imagePan, setImagePan] = useState({ x: 0, y: 0 })
+  const [isRecording, setIsRecording] = useState(false)
+  const [recordingTime, setRecordingTime] = useState(0)
+  const isImagePanningRef = useRef(false)
+  const imagePanStartRef = useRef({ x: 0, y: 0 })
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const audioChunksRef = useRef<Blob[]>([])
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const recordingTimeRef = useRef(0)
+
+  const clipboardImage = usePopupStore((s) => s.clipboardImage)
+  const theme = THEME_BY_PLATFORM[chat.platformId] || THEME_BY_PLATFORM.whatsapp
+
+  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const isMountedRef = useRef(true)
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const prevCountRef = useRef(initialCached.length)
+  /** True while the feed is parked at (or within 120px of) the newest message. */
+  const isAtBottomRef = useRef(true)
+  /** Ignore scroll events emitted while our own smooth scroll is still travelling. */
+  const programmaticUntilRef = useRef(0)
+  /**
+   * Serializes outbound platform automation. All send paths drive the same remote
+   * composer, so they must not interleave — but the UI must never wait on them.
+   * Chaining here keeps the input live for back-to-back sends.
+   */
+  const sendQueueRef = useRef<Promise<void>>(Promise.resolve())
+  /**
+   * True while a background poll is still in flight. Without this the 1.2s interval
+   * simply stacked: a scrape that took 2s left two, then three, then four requests
+   * queued against the same page, and each one delayed the send the user was
+   * actually waiting on.
+   */
+  const pollBusyRef = useRef(false)
+  /**
+   * How many sends are queued or running. Polls stand down entirely for their
+   * duration — the reconciliation loads fired right after each send are the only
+   * reads a send needs, and every other one is pure contention.
+   */
+  const sendBusyRef = useRef(0)
+
+  // Dragging state for header
+  const isDraggingRef = useRef(false)
+  const dragStartPosRef = useRef({ x: 0, y: 0 })
+
+  /**
+   * The one and only scroll mechanism. The previous implementation drove the
+   * container with `scrollTo({ top: scrollHeight + 2000 })` *and* called
+   * `scrollIntoView` on a sentinel div — two overlapping smooth animations racing
+   * on the same element, which is exactly what made the thread bounce up and down.
+   */
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    if (smooth) {
+      programmaticUntilRef.current = Date.now() + 600
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
+    isAtBottomRef.current = true
+  }, [])
+
+  // Track scroll position: drives the floating jump button and auto-scroll gating.
+  const handleScroll = useCallback(() => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const isUp = distanceFromBottom > 120
+    // A smooth scroll reports intermediate positions on its way down. Honouring those
+    // would let a message arriving mid-animation cancel the follow and strand the feed.
+    if (Date.now() >= programmaticUntilRef.current) {
+      isAtBottomRef.current = !isUp
+    }
+    setShowScrollBottom(isUp)
+  }, [])
+
+  const isContactTyping = useMemo(() => {
+    return messages.some((m) => m.isTyping)
+  }, [messages])
+
+  const handleDraftChange = useCallback((val: string) => {
+    setDraft(val)
+    if (val.trim()) {
+      void window.syncpaws.sendTyping({ platformId: chat.platformId, chatId: chat.chatId, isTyping: true })
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current)
+      typingTimerRef.current = setTimeout(() => {
+        void window.syncpaws.sendTyping({ platformId: chat.platformId, chatId: chat.chatId, isTyping: false })
+      }, 3000)
+    }
+  }, [chat.platformId, chat.chatId])
+
+  const loadMessages = useCallback(async (isBackgroundPoll = false) => {
+    // A background poll is never worth queueing behind another poll, and never
+    // worth putting in front of a send. Skipping one costs nothing: the next tick
+    // is 1.2s away and the thread already shows current content.
+    if (isBackgroundPoll && (pollBusyRef.current || sendBusyRef.current > 0)) return
+    if (isBackgroundPoll) pollBusyRef.current = true
+    if (!isBackgroundPoll && initialCached.length === 0) setLoading(true)
+    try {
+      const msgs = await window.syncpaws.getChatMessages({
+        platformId: chat.platformId,
+        chatId: chat.chatId,
+        limit: 35
+      })
+      if (isMountedRef.current && msgs) {
+        setMessages((prev) => {
+          if (msgs.length === 0) return prev
+
+          // Retrieve cached audio items for this conversation
+          const cachedAudios = Array.from(localAudioMap.entries())
+            .filter(([k]) => k.startsWith(cacheKey))
+            .map(([, v]) => v)
+            .sort((a, b) => a.timestamp - b.timestamp)
+
+          const merged = [...msgs]
+
+          // Attach cached media URLs (images / voice notes) so they never flicker or vanish on polls
+          for (const m of merged) {
+            if (m.mediaUrl) {
+              localMediaMap.set(m.id, m.mediaUrl)
+            } else {
+              const knownMedia = localMediaMap.get(m.id) || prev.find((p) => p.id === m.id)?.mediaUrl
+              if (knownMedia) {
+                m.mediaUrl = knownMedia
+                localMediaMap.set(m.id, knownMedia)
+              }
+            }
+          }
+
+          // Attach cached audio URLs to outgoing voice messages
+          const outgoingVoices = merged.filter((m) => m.type === 'voice' && m.isOutgoing)
+          outgoingVoices.forEach((m, i) => {
+            const cached = cachedAudios[i] || cachedAudios[cachedAudios.length - 1]
+            if (cached && !m.mediaUrl) {
+              m.mediaUrl = cached.url
+              if (!m.audioDuration || m.audioDuration === '0:18') {
+                m.audioDuration = cached.duration
+              }
+            }
+          })
+
+          // Retain all pending local/optimistic messages that aren't yet echoed back by the platform.
+          const localMessages = prev.filter(
+            (m) =>
+              (m.id.startsWith('opt-') || m.id.startsWith('vn-')) &&
+              (!m.timestamp || Date.now() - m.timestamp < RECONCILE_GRACE_MS || m.status === 'sending')
+          )
+
+          // Ids the platform had already shown us before this scrape. An echo of a message
+          // we just sent is by definition NEW, so requiring novelty stops an identical
+          // earlier message ("ok" sent twice) from absorbing the pending bubble.
+          const previouslyKnownIds = new Set(
+            prev.filter((m) => !m.id.startsWith('opt-') && !m.id.startsWith('vn-')).map((m) => m.id)
+          )
+          // One scraped message can only ever be the echo of a single pending bubble.
+          const claimed = new Set<number>()
+
+          for (const loc of localMessages) {
+            // Only the tail of the thread can hold something we just sent.
+            const searchFrom = Math.max(0, merged.length - ECHO_SEARCH_WINDOW)
+            let matchIdx = -1
+            for (let i = merged.length - 1; i >= searchFrom; i--) {
+              const cand = merged[i]
+              if (claimed.has(i) || !cand.isOutgoing || previouslyKnownIds.has(cand.id)) continue
+              // EXACT text match or media match.
+              const isEcho =
+                loc.type === 'voice'
+                  ? cand.type === 'voice' &&
+                    (!loc.audioDuration || !cand.audioDuration || loc.audioDuration === cand.audioDuration)
+                  : loc.type === 'image' || loc.mediaUrl
+                    ? (cand.type === 'image' || Boolean(cand.mediaUrl))
+                    : isSameMessageText(cand.text, loc.text)
+              if (isEcho) {
+                matchIdx = i
+                break
+              }
+            }
+
+            if (matchIdx >= 0) {
+              claimed.add(matchIdx)
+              // Echo found — carry local-only playback data across, then let the optimistic
+              // bubble retire in favour of the real one.
+              if (loc.mediaUrl) {
+                merged[matchIdx].mediaUrl = loc.mediaUrl
+                localMediaMap.set(merged[matchIdx].id, loc.mediaUrl)
+              }
+              if (loc.audioDuration && (!merged[matchIdx].audioDuration || merged[matchIdx].audioDuration === '0:18')) {
+                merged[matchIdx].audioDuration = loc.audioDuration
+              }
+            } else {
+              // Not echoed yet — keep the bubble on screen exactly where the user saw it.
+              merged.push(loc)
+            }
+          }
+
+          // NO re-sorting here. The scraper already returns messages in authoritative order.
+          // Prevent unnecessary re-renders & layout shifts if messages are unchanged
+          if (
+            prev.length === merged.length &&
+            prev.every(
+              (m, i) =>
+                m.id === merged[i]?.id &&
+                m.status === merged[i]?.status &&
+                m.text === merged[i]?.text &&
+                m.isOutgoing === merged[i]?.isOutgoing &&
+                m.mediaUrl === merged[i]?.mediaUrl
+            )
+          ) {
+            return prev
+          }
+
+          setCachedMessages(cacheKey, merged)
+          return merged
+        })
+      }
+    } catch {
+      /* degrade silently */
+    } finally {
+      if (isBackgroundPoll) pollBusyRef.current = false
+      if (isMountedRef.current && !isBackgroundPoll) {
+        setLoading(false)
+        setTimeout(() => scrollToBottom(false), 20)
+        setTimeout(() => scrollToBottom(false), 80)
+      }
+    }
+  }, [chat.platformId, chat.chatId, cacheKey, initialCached.length, scrollToBottom])
+
+  // Track latest message ID so genuinely new content can trigger a scroll
+  const lastMsgIdRef = useRef<string | undefined>(messages[messages.length - 1]?.id)
+
+  /**
+   * Single auto-scroll effect, gated on the user already being at the bottom —
+   * WhatsApp never yanks you down while you are reading history, it just offers the
+   * jump-to-latest button. There were previously two effects doing this, one of them
+   * with `showScrollBottom` in its dependency array, so scrolling changed state which
+   * re-ran the effect which scrolled again: a self-feeding loop.
+   */
+  useEffect(() => {
+    const latestId = messages[messages.length - 1]?.id
+    const grew = messages.length > prevCountRef.current
+    const tailChanged = latestId !== lastMsgIdRef.current
+    prevCountRef.current = messages.length
+    lastMsgIdRef.current = latestId
+    if (!grew && !tailChanged) return
+    if (isAtBottomRef.current) scrollToBottom(true)
+  }, [messages, scrollToBottom])
+
+  useEffect(() => {
+    isMountedRef.current = true
+    void loadMessages(false)
+    setTimeout(() => scrollToBottom(false), 30)
+    setTimeout(() => scrollToBottom(false), 120)
+
+    // Live background polling every 1.2s
+    const timer = setInterval(() => {
+      void loadMessages(true)
+    }, 1200)
+
+    requestAnimationFrame(() => inputRef.current?.focus())
+
+    return () => {
+      isMountedRef.current = false
+      clearInterval(timer)
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current)
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current)
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop()
+      }
+    }
+  }, [loadMessages])
+
+  // Auto-scroll on new message arrivals is handled by the single effect above.
+  // A second effect here used to duplicate that work with `showScrollBottom` in its
+  // deps, which turned every scroll into another scroll.
+
+  // Window drag handler on header
+  const handleMouseDown = useCallback((e: MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button, input, a')) return
+    isDraggingRef.current = true
+    dragStartPosRef.current = { x: e.screenX, y: e.screenY }
+
+    const onMouseMove = (ev: globalThis.MouseEvent): void => {
+      if (!isDraggingRef.current) return
+      const dx = ev.screenX - dragStartPosRef.current.x
+      const dy = ev.screenY - dragStartPosRef.current.y
+      if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+        dragStartPosRef.current = { x: ev.screenX, y: ev.screenY }
+        void window.syncpaws.movePopup(dx, dy)
+      }
+    }
+
+    const onMouseUp = (): void => {
+      isDraggingRef.current = false
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', onMouseUp)
+    }
+
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', onMouseUp)
+  }, [])
+
+  // Send message handler (includes quoted reply context if active)
+  const handleSend = useCallback(() => {
+    const text = draft.trim()
+    if (!text) return
+
+    setDraft('')
+    const stagedReply = replyingTo
+    setReplyingTo(null)
+    setShowEmojiTray(false)
+
+    const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const optimisticMsg: ChatMessage = {
+      id: optimisticId,
+      text,
+      isOutgoing: true,
+      type: 'text',
+      timestamp: Date.now(),
+      status: 'sending',
+      replyTo: stagedReply || undefined
+    }
+
+    setMessages((prev) => {
+      const next = [...prev, optimisticMsg]
+      setCachedMessages(cacheKey, next)
+      return next
+    })
+    // Sending always parks you at the newest message, as WhatsApp does.
+    scrollToBottom(false)
+
+    const markStatus = (status: ChatMessage['status']): void => {
+      if (!isMountedRef.current) return
+      setMessages((prev) => {
+        const updated: ChatMessage[] = prev.map((m) => (m.id === optimisticId ? { ...m, status } : m))
+        setCachedMessages(cacheKey, updated)
+        return updated
+      })
+    }
+
+    // Dispatch behind the queue so the composer stays usable immediately. The bubble is
+    // already on screen; it carries its own 'sending' tick until the platform confirms.
+    // The busy count is raised *now*, not inside the queued task: a poll tick landing in
+    // the gap between enqueue and execution would otherwise reach the page first and the
+    // send would wait behind a full scrape.
+    sendBusyRef.current++
+    sendQueueRef.current = sendQueueRef.current
+      .then(async () => {
+        try {
+          const results = await window.syncpaws.sendText(
+            [{ platformId: chat.platformId, chatId: chat.chatId, name: chat.name }],
+            text
+          )
+          void window.syncpaws.sendTyping({
+            platformId: chat.platformId,
+            chatId: chat.chatId,
+            isTyping: false
+          })
+          markStatus(results.every((r) => r.ok) ? 'sent' : 'failed')
+        } catch {
+          markStatus('failed')
+        } finally {
+          // Released before the reconciles below are scheduled, so they still run.
+          sendBusyRef.current = Math.max(0, sendBusyRef.current - 1)
+        }
+        // Reconcile promptly instead of waiting out the 1.2s poll, so the real bubble
+        // takes over invisibly rather than after a visible beat.
+        setTimeout(() => void loadMessages(true), 150)
+        setTimeout(() => void loadMessages(true), 700)
+      })
+      .catch(() => {
+        /* never let one failed send wedge the queue (the lock is already released) */
+      })
+  }, [draft, replyingTo, chat, cacheKey, scrollToBottom, loadMessages])
+
+  // Send clipboard image
+  const handleSendImage = useCallback(() => {
+    if (!clipboardImage || sending) return
+    setSending(true)
+    setShowEmojiTray(false)
+
+    const optimisticId = `opt-img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const optimisticMsg: ChatMessage = {
+      id: optimisticId,
+      text: '📷 [Photo]',
+      isOutgoing: true,
+      type: 'image',
+      mediaUrl: clipboardImage.dataUrl,
+      timestamp: Date.now(),
+      status: 'sending'
+    }
+
+    if (clipboardImage.dataUrl) {
+      localMediaMap.set(optimisticId, clipboardImage.dataUrl)
+    }
+
+    setMessages((prev) => {
+      const next = [...prev, optimisticMsg]
+      setCachedMessages(cacheKey, next)
+      return next
+    })
+    scrollToBottom(false)
+
+    const markStatus = (status: ChatMessage['status']): void => {
+      if (!isMountedRef.current) return
+      setMessages((prev) => {
+        const updated: ChatMessage[] = prev.map((m) => (m.id === optimisticId ? { ...m, status } : m))
+        setCachedMessages(cacheKey, updated)
+        return updated
+      })
+    }
+
+    sendBusyRef.current++
+    sendQueueRef.current = sendQueueRef.current
+      .then(async () => {
+        try {
+          const results = await window.syncpaws.sendClipboard([
+            { platformId: chat.platformId, chatId: chat.chatId, name: chat.name }
+          ])
+          markStatus(results.every((r) => r.ok) ? 'sent' : 'failed')
+        } catch {
+          markStatus('failed')
+        } finally {
+          sendBusyRef.current = Math.max(0, sendBusyRef.current - 1)
+          if (isMountedRef.current) setSending(false)
+        }
+        setTimeout(() => void loadMessages(true), 300)
+        setTimeout(() => void loadMessages(true), 1000)
+      })
+      .catch(() => {
+        if (isMountedRef.current) setSending(false)
+      })
+  }, [clipboardImage, sending, chat, cacheKey, scrollToBottom, loadMessages])
+
+  const startRecording = useCallback(async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
+          ? 'audio/ogg;codecs=opus'
+          : 'audio/webm'
+      const recorder = new MediaRecorder(stream, { mimeType })
+      audioChunksRef.current = []
+      recordingTimeRef.current = 0
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunksRef.current.push(e.data)
+      }
+
+      recorder.onstop = () => {
+        const actualMime = recorder.mimeType || mimeType || 'audio/webm'
+        const blob = new Blob(audioChunksRef.current, { type: actualMime })
+        const url = URL.createObjectURL(blob)
+        const durSecs = Math.max(1, recordingTimeRef.current)
+        const m = Math.floor(durSecs / 60)
+        const s = durSecs % 60
+        const durStr = `${m}:${s < 10 ? '0' : ''}${s}`
+
+        const optimisticId = `vn-${Date.now()}`
+        const vnMsg: ChatMessage = {
+          id: optimisticId,
+          text: '🎤 Voice message',
+          isOutgoing: true,
+          type: 'voice',
+          audioDuration: durStr,
+          mediaUrl: url,
+          timestamp: Date.now(),
+          status: 'sending'
+        }
+        localAudioMap.set(`${cacheKey}:${optimisticId}`, { url, dataUrl: '', duration: durStr, timestamp: Date.now() })
+        setMessages((prev) => [...prev, vnMsg])
+        scrollToBottom(true)
+
+        // Convert audio blob to data URL and send as real audio file to the platform
+        const reader = new FileReader()
+        reader.onloadend = async () => {
+          const dataUrl = reader.result as string
+          localAudioMap.set(`${cacheKey}:${optimisticId}`, { url, dataUrl, duration: durStr, timestamp: Date.now() })
+          sendBusyRef.current++
+          sendQueueRef.current = sendQueueRef.current
+            .then(async () => {
+              try {
+                const results = await window.syncpaws.sendVoiceNote(
+                  [{ platformId: chat.platformId, chatId: chat.chatId, name: chat.name }],
+                  dataUrl,
+                  durStr
+                )
+                const ok = results.every((r) => r.ok)
+                if (isMountedRef.current) {
+                  setMessages((prev) =>
+                    prev.map((m) => (m.id === optimisticId ? { ...m, status: ok ? 'sent' : 'failed' } : m))
+                  )
+                }
+                setTimeout(() => void loadMessages(true), 800)
+              } catch {
+                if (isMountedRef.current) {
+                  setMessages((prev) =>
+                    prev.map((m) => (m.id === optimisticId ? { ...m, status: 'failed' } : m))
+                  )
+                }
+              } finally {
+                sendBusyRef.current = Math.max(0, sendBusyRef.current - 1)
+              }
+            })
+            .catch(() => {
+              /* never let one failed send wedge the queue */
+            })
+        }
+        reader.readAsDataURL(blob)
+
+        stream.getTracks().forEach((t) => t.stop())
+      }
+
+      recorder.start(100) // collect data every 100ms
+      mediaRecorderRef.current = recorder
+      setIsRecording(true)
+      setRecordingTime(0)
+      recordingTimeRef.current = 0
+
+      recordingTimerRef.current = setInterval(() => {
+        recordingTimeRef.current += 1
+        setRecordingTime((prev) => prev + 1)
+      }, 1000)
+    } catch {
+      // Mic permission denied or unavailable
+    }
+  }, [chat, scrollToBottom])
+
+  const stopRecording = useCallback(() => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop()
+    }
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current)
+      recordingTimerRef.current = null
+    }
+    setIsRecording(false)
+  }, [])
+
+  // Reply trigger from ChatBubble action
+  const handleStartReply = useCallback((msg: ChatMessage) => {
+    setReplyingTo({
+      id: msg.id,
+      senderName: msg.senderName || (msg.isOutgoing ? 'You' : chat.name),
+      text: msg.text,
+      isOutgoing: msg.isOutgoing,
+      mediaType: msg.type
+    })
+    inputRef.current?.focus()
+  }, [chat.name])
+
+  // React to a message
+  const handleReact = useCallback((msg: ChatMessage, emoji: string) => {
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== msg.id) return m
+        const current = m.reactions || []
+        const hasReacted = current.some((r) => r.emoji === emoji && r.isMine)
+        let updated
+        if (hasReacted) {
+          updated = current
+            .map((r) => (r.emoji === emoji ? { ...r, count: (r.count || 1) - 1, isMine: false } : r))
+            .filter((r) => (r.count || 0) > 0)
+        } else {
+          const match = current.find((r) => r.emoji === emoji)
+          if (match) {
+            updated = current.map((r) =>
+              r.emoji === emoji ? { ...r, count: (r.count || 1) + 1, isMine: true } : r
+            )
+          } else {
+            updated = [...current, { emoji, count: 1, isMine: true }]
+          }
+        }
+        return { ...m, reactions: updated }
+      })
+    )
+  }, [])
+
+  // Filter messages for live search
+  const filteredMessages = useMemo(() => {
+    if (!searchFilter.trim()) return messages
+    const q = searchFilter.toLowerCase()
+    return messages.filter(
+      (m) =>
+        m.text.toLowerCase().includes(q) ||
+        (m.senderName && m.senderName.toLowerCase().includes(q))
+    )
+  }, [messages, searchFilter])
+
+  return (
+    <div className="flex h-[500px] w-[390px] flex-col overflow-hidden rounded-2xl bg-surface text-fg shadow-2xl ring-1 ring-inset ring-line/80 select-none animate-in zoom-in-95 duration-150">
+      {/* Draggable Header */}
+      <div
+        onMouseDown={handleMouseDown}
+        className={`relative flex cursor-move items-center justify-between border-b ${theme.headerBorder} bg-gradient-to-b ${theme.headerGlow} px-3 py-2.5 backdrop-blur-lg z-10`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {/* Back button */}
+          <button
+            type="button"
+            onClick={onBack}
+            title="Back to search (Esc)"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-fg-muted transition-colors hover:bg-surface-3 hover:text-fg active:scale-95"
+          >
+            <ArrowBackIcon size={16} />
+          </button>
+
+          <Avatar
+            name={chat.name}
+            platformId={chat.platformId}
+            avatarUrl={chat.avatarUrl}
+            presence={chat.presence}
+            size={36}
+          />
+
+          <div className="min-w-0 max-w-[170px]">
+            <div className="truncate text-[14.5px] font-bold tracking-tight text-fg flex items-center gap-1.5">
+              <span className="truncate">{chat.name}</span>
+            </div>
+            <div className="flex items-center gap-1 truncate text-[11px] text-fg-subtle">
+              <PlatformIcon platformId={chat.platformId} size={12} />
+              {isContactTyping ? (
+                <span className="truncate font-semibold text-emerald-500 dark:text-emerald-400 animate-pulse">
+                  typing…
+                </span>
+              ) : (
+                <span className="truncate">
+                  {chat.username ? `@${chat.username}` : theme.platformName}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Search in chat */}
+          <button
+            type="button"
+            onClick={() => setShowSearch((prev) => !prev)}
+            title="Search in conversation"
+            className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+              showSearch ? 'bg-accent text-white' : 'text-fg-muted hover:bg-surface-3 hover:text-fg'
+            }`}
+          >
+            <SearchIcon size={14} />
+          </button>
+
+          {/* Open full app */}
+          <button
+            type="button"
+            onClick={() => {
+              void window.syncpaws.openChat({ platformId: chat.platformId, chatId: chat.chatId })
+              onClose()
+            }}
+            title={`Open full ${theme.platformName}`}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-fg-muted transition-colors hover:bg-surface-3 hover:text-fg"
+          >
+            <OpenIcon size={14} />
+          </button>
+
+          {/* Close */}
+          <button
+            type="button"
+            onClick={onClose}
+            title="Close"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-fg-muted transition-colors hover:bg-surface-3 hover:text-fg"
+          >
+            <CloseIcon size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Optional Search Filter Bar */}
+      {showSearch && (
+        <div className="flex items-center gap-2 border-b border-line bg-surface-2 px-3 py-1.5 text-xs animate-in slide-in-from-top-1 duration-150">
+          <SearchIcon size={13} className="text-fg-subtle shrink-0" />
+          <input
+            value={searchFilter}
+            onChange={(e) => setSearchFilter(e.target.value)}
+            placeholder="Search in this chat…"
+            className="w-full bg-transparent text-[13px] text-fg placeholder:text-fg-subtle focus:outline-none"
+            autoFocus
+          />
+          {searchFilter && (
+            <button
+              type="button"
+              onClick={() => setSearchFilter('')}
+              className="text-fg-subtle hover:text-fg"
+            >
+              <CloseIcon size={12} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Message Feed with Platform Authentic Background */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        className={`sp-scroll relative flex-1 overflow-y-auto px-3.5 py-3 space-y-2 select-text ${theme.chatBgLight} dark:${theme.chatBgDark}`}
+      >
+        {/* Subtle WhatsApp Wallpaper Pattern Overlay */}
+        {chat.platformId === 'whatsapp' && (
+          <div className="pointer-events-none absolute inset-0 opacity-[0.035] dark:opacity-[0.06] bg-repeat bg-[radial-gradient(#25d366_1px,transparent_1px)] [background-size:16px_16px]" />
+        )}
+
+        {loading && messages.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 py-xl text-fg-subtle">
+            <SpinnerIcon size={24} />
+            <span className="text-micro font-medium">Loading conversation…</span>
+          </div>
+        ) : filteredMessages.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-md py-lg text-center select-none">
+            <Avatar
+              name={chat.name}
+              platformId={chat.platformId}
+              avatarUrl={chat.avatarUrl}
+              size={58}
+            />
+            <div>
+              <div className="text-[16px] font-bold text-fg">{chat.name}</div>
+              <div className="text-micro text-fg-subtle mt-0.5">
+                {chat.username ? `@${chat.username}` : theme.platformName}
+              </div>
+            </div>
+            <div className="max-w-[240px] rounded-xl bg-surface-2/80 dark:bg-surface-3/80 px-3.5 py-2.5 text-micro leading-snug text-fg-subtle border border-line/60 mt-1 shadow-sm">
+              Send a message or voice note below. It delivers straight to their {theme.platformName}.
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Date Separator Pill */}
+            <div className="flex justify-center my-2 sticky top-1 z-10 select-none">
+              <span className="rounded-full bg-surface-2/90 dark:bg-[#1f2c34]/90 px-3 py-0.5 text-[10.5px] font-bold tracking-tight text-fg-subtle border border-line/50 shadow-sm backdrop-blur">
+                TODAY
+              </span>
+            </div>
+
+            {filteredMessages.map((msg) => (
+              <ChatBubble
+                key={msg.id}
+                message={msg}
+                platformId={chat.platformId}
+                contactName={chat.name}
+                onReply={handleStartReply}
+                onReact={handleReact}
+                onOpenMedia={(msg) => {
+                  if (msg.mediaUrl) {
+                    setImageZoom(1)
+                    setImagePan({ x: 0, y: 0 })
+                    setFullscreenImage(msg.mediaUrl)
+                  }
+                }}
+                onPlayVoiceNote={(msg) => {
+                  void window.syncpaws.playVoiceNote({
+                    platformId: chat.platformId,
+                    chatId: chat.chatId,
+                    messageId: msg.id,
+                    text: msg.text
+                  })
+                }}
+              />
+            ))}
+
+            {/* Live Typing Indicator Bubble in Feed */}
+            {isContactTyping && (
+              <div className="flex items-start py-1 animate-in fade-in zoom-in-95 duration-150">
+                <div className="flex items-center gap-1.5 rounded-2xl rounded-tl-xs bg-white dark:bg-[#202c33] px-3.5 py-2.5 shadow-xs border border-black/5 dark:border-white/5">
+                  <span className="h-2 w-2 rounded-full bg-fg-subtle/70 animate-bounce [animation-delay:-0.3s]" />
+                  <span className="h-2 w-2 rounded-full bg-fg-subtle/70 animate-bounce [animation-delay:-0.15s]" />
+                  <span className="h-2 w-2 rounded-full bg-fg-subtle/70 animate-bounce" />
+                </div>
+              </div>
+            )}
+          </>
+        )}
+        <div ref={messagesEndRef} />
+
+        {/* Scroll-To-Bottom Floating Button.
+            The wrapper is deliberately zero-height with its vertical margin killed:
+            the button used to sit in the scroll flow, so every toggle changed
+            scrollHeight and visibly nudged the thread. */}
+        {showScrollBottom && (
+          <div className="pointer-events-none sticky bottom-2 z-20 flex h-0 justify-end !mt-0">
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              title="Scroll to latest"
+              className="pointer-events-auto flex h-8 w-8 -translate-y-full items-center justify-center rounded-full bg-surface-2 dark:bg-surface-3 text-fg shadow-lg border border-line transition-transform active:scale-95 animate-in fade-in zoom-in-90 duration-100"
+            >
+              <ChevronDownIcon size={16} />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Quoted Reply Staged Bar above Composer */}
+      {replyingTo && (
+        <QuotedReplyBanner
+          platformId={chat.platformId}
+          reply={replyingTo}
+          isComposerDraft
+          onCancel={() => setReplyingTo(null)}
+        />
+      )}
+
+      {/* Emoji Quick Tray */}
+      {showEmojiTray && (
+        <div className="flex items-center justify-between border-t border-line bg-surface-2 px-3 py-1.5 text-lg animate-in slide-in-from-bottom-1 duration-100">
+          <div className="flex items-center gap-2 overflow-x-auto sp-scroll py-0.5">
+            {QUICK_EMOJIS.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                onClick={() => {
+                  setDraft((prev) => prev + emoji)
+                  inputRef.current?.focus()
+                }}
+                className="rounded-full p-1 transition-transform hover:scale-125 active:scale-95"
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowEmojiTray(false)}
+            className="text-fg-subtle hover:text-fg ml-2 text-xs"
+          >
+            <CloseIcon size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Live Message Composer */}
+      <div className="border-t border-line bg-surface/95 dark:bg-[#16161a]/95 px-3 py-2.5 backdrop-blur-md">
+        <div className="flex items-center gap-2">
+          {/* Emoji Tray Toggle Button */}
+          <button
+            type="button"
+            onClick={() => setShowEmojiTray((prev) => !prev)}
+            title="Add emoji"
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors ${
+              showEmojiTray ? 'bg-accent/20 text-accent' : 'text-fg-subtle hover:bg-surface-2 hover:text-fg'
+            }`}
+          >
+            <SmileIcon size={19} />
+          </button>
+
+          {/* Screenshot / Image Button */}
+          {clipboardImage && (
+            <button
+              type="button"
+              onClick={() => void handleSendImage()}
+              disabled={sending}
+              title="Send clipboard screenshot"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent/15 text-accent transition-all hover:bg-accent/25 active:scale-95 shadow-sm ring-1 ring-inset ring-accent/30"
+            >
+              <ImageIcon size={17} />
+            </button>
+          )}
+
+          {/* Voice Note Record Button */}
+          <button
+            type="button"
+            onClick={() => {
+              if (isRecording) {
+                stopRecording()
+              } else {
+                void startRecording()
+              }
+            }}
+            title={isRecording ? 'Stop recording' : 'Record voice note'}
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all active:scale-95 ${
+              isRecording
+                ? 'bg-red-500 text-white shadow-lg shadow-red-500/30 animate-pulse'
+                : 'text-fg-muted hover:bg-surface-2 hover:text-accent'
+            }`}
+          >
+            {isRecording ? (
+              <span className="h-3.5 w-3.5 rounded-sm bg-white" />
+            ) : (
+              <MicIcon size={18} />
+            )}
+          </button>
+
+          {/* Text Input Pill or Recording Indicator */}
+          {isRecording ? (
+            <div className="flex h-10 flex-1 items-center gap-2.5 rounded-full bg-red-500/10 dark:bg-red-500/15 px-3.5 ring-1 ring-inset ring-red-500/30 transition-all animate-in fade-in duration-150">
+              <span className="h-2.5 w-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
+              <span className="text-[14px] font-mono font-semibold text-red-500 dark:text-red-400">
+                {Math.floor(recordingTime / 60)}:{String(recordingTime % 60).padStart(2, '0')}
+              </span>
+              <span className="text-[12px] text-fg-subtle truncate">Recording…</span>
+            </div>
+          ) : (
+            <div
+              className={`flex h-10 flex-1 items-center gap-2 rounded-full bg-surface-2 dark:bg-[#202026] px-3.5 ring-1 ring-inset ring-line/80 focus-within:ring-2 focus-within:ring-accent transition-all shadow-inner`}
+            >
+              <input
+                ref={inputRef}
+                value={draft}
+                onChange={(e) => handleDraftChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    handleSend()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    if (fullscreenImage) setFullscreenImage(null)
+                    else if (replyingTo) setReplyingTo(null)
+                    else if (showEmojiTray) setShowEmojiTray(false)
+                    else onBack()
+                  }
+                }}
+                placeholder={replyingTo ? `Reply to ${replyingTo.senderName || 'message'}…` : `Message ${chat.name}…`}
+                className="min-w-0 flex-1 bg-transparent text-[14px] leading-none text-fg placeholder:text-fg-subtle focus:outline-none"
+                spellCheck
+                autoComplete="off"
+              />
+            </div>
+          )}
+
+          {/* Send Action Button */}
+          <button
+            type="button"
+            onClick={() => handleSend()}
+            disabled={!draft.trim()}
+            aria-label="Send message"
+            title="Send message"
+            className={[
+              'flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all active:scale-95 shadow-md',
+              !draft.trim()
+                ? 'cursor-not-allowed bg-surface-3 text-fg-subtle opacity-50'
+                : 'bg-accent text-white hover:brightness-110 shadow-product opacity-100'
+            ].join(' ')}
+          >
+            <SendIcon size={17} />
+          </button>
+        </div>
+      </div>
+
+      {/* Fullscreen Interactive Zoom & Pan Lightbox */}
+      {fullscreenImage && (
+        <div 
+          className="absolute inset-0 z-50 flex flex-col items-center justify-between bg-black/95 backdrop-blur-md animate-in fade-in duration-150 select-none"
+          onClick={(e) => {
+            if ((e.target as HTMLElement).tagName !== 'IMG' && !(e.target as HTMLElement).closest('button, .lightbox-controls')) {
+              setFullscreenImage(null)
+            }
+          }}
+          onWheel={(e) => {
+            e.preventDefault()
+            const delta = e.deltaY < 0 ? 0.3 : -0.3
+            setImageZoom((prev) => {
+              const next = Math.max(1, Math.min(4, Number((prev + delta).toFixed(2))))
+              if (next === 1) setImagePan({ x: 0, y: 0 })
+              return next
+            })
+          }}
+        >
+          {/* Top Bar Controls */}
+          <div className="lightbox-controls flex w-full items-center justify-between px-3.5 py-2.5 bg-gradient-to-b from-black/80 to-transparent z-20">
+            <div className="flex items-center gap-1.5 text-xs text-white/80 font-medium">
+              <span className="bg-white/10 px-2 py-0.5 rounded-full text-[11px] font-mono">
+                {Math.round(imageZoom * 100)}%
+              </span>
+              <span className="text-[10px] text-white/50">Scroll / click to zoom</span>
+            </div>
+            
+            <div className="flex items-center gap-1.5">
+              {/* Zoom Out Button */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setImageZoom((z) => {
+                    const next = Math.max(1, z - 0.5)
+                    if (next === 1) setImagePan({ x: 0, y: 0 })
+                    return next
+                  })
+                }}
+                disabled={imageZoom <= 1}
+                title="Zoom Out"
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 disabled:opacity-30 disabled:hover:bg-white/10 transition-all text-sm font-bold"
+              >
+                −
+              </button>
+
+              {/* Reset Zoom Button */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setImageZoom(1)
+                  setImagePan({ x: 0, y: 0 })
+                }}
+                title="Reset Zoom (100%)"
+                className="flex h-7 px-2 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 transition-all text-[10.5px] font-semibold"
+              >
+                1x
+              </button>
+
+              {/* Zoom In Button */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setImageZoom((z) => Math.min(4, z + 0.5))
+                }}
+                disabled={imageZoom >= 4}
+                title="Zoom In"
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 disabled:opacity-30 disabled:hover:bg-white/10 transition-all text-sm font-bold"
+              >
+                +
+              </button>
+
+              {/* Close Button */}
+              <button 
+                type="button"
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/30 hover:scale-105 transition-all ml-1"
+                onClick={(e) => { e.stopPropagation(); setFullscreenImage(null) }}
+                title="Close (Esc)"
+              >
+                <CloseIcon size={14} />
+              </button>
+            </div>
+          </div>
+
+          {/* Interactive Image Viewport */}
+          <div 
+            className="flex-1 w-full flex items-center justify-center overflow-hidden relative cursor-grab active:cursor-grabbing"
+            onMouseDown={(e) => {
+              if (imageZoom <= 1) return
+              isImagePanningRef.current = true
+              imagePanStartRef.current = { x: e.clientX - imagePan.x, y: e.clientY - imagePan.y }
+            }}
+            onMouseMove={(e) => {
+              if (!isImagePanningRef.current || imageZoom <= 1) return
+              setImagePan({
+                x: e.clientX - imagePanStartRef.current.x,
+                y: e.clientY - imagePanStartRef.current.y
+              })
+            }}
+            onMouseUp={() => { isImagePanningRef.current = false }}
+            onMouseLeave={() => { isImagePanningRef.current = false }}
+          >
+            <img 
+              src={fullscreenImage} 
+              alt="Fullscreen view" 
+              style={{
+                transform: `scale(${imageZoom}) translate(${imagePan.x / imageZoom}px, ${imagePan.y / imageZoom}px)`,
+                transition: isImagePanningRef.current ? 'none' : 'transform 0.15s ease-out'
+              }}
+              onClick={(e) => {
+                e.stopPropagation()
+                setImageZoom((prev) => {
+                  if (prev >= 3) {
+                    setImagePan({ x: 0, y: 0 })
+                    return 1
+                  }
+                  return prev + 1
+                })
+              }}
+              className="max-h-[82%] max-w-[88%] object-contain rounded-lg shadow-2xl select-none"
+              draggable={false}
+            />
+          </div>
+
+          {/* Bottom Hint */}
+          <div className="lightbox-controls pb-3 text-center text-[10.5px] text-white/40">
+            Click image to zoom in • Drag to pan when zoomed
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

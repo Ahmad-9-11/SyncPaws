@@ -1,0 +1,161 @@
+/**
+ * Mascot-only styles. Everything animated here is GPU-cheap (transform/opacity)
+ * so the widget can run 24/7 for near-zero CPU. Timing/curve values mirror the
+ * constants in `constants.ts`; where a value needs to stay in sync with the TS
+ * logic it's injected as a CSS custom property from the component, so this file
+ * only owns the keyframes and the compositing.
+ */
+
+/* The full-window stage. A soft dual drop-shadow (dark body + faint light rim)
+   keeps the black cat legible over any wallpaper, light or dark. */
+.sp-cat-stage {
+  position: absolute;
+  inset: 0;
+  --cat-fill: #17171b;
+  --eye-white: #f5f5f3;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.45)) drop-shadow(0 0 1px rgba(255, 255, 255, 0.35));
+}
+
+/* The pounce/hover container — holds every layer so they scale as one unit.
+   Origin sits low so the pounce grows *upward* and never drifts off the pinned
+   corner. */
+.sp-cat {
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 86%;
+  transition: transform var(--hover-dur) ease;
+  /* Promote to its own compositor layer so the pounce/hover scale starts on the
+     GPU with no first-frame layerisation hitch. */
+  will-change: transform;
+}
+.sp-cat.is-hover {
+  transform: scale(var(--hover-scale));
+}
+/* The keyframe animation overrides the hover transform while it plays, then
+   hands back to the (possibly still-hovered) resting transform. */
+.sp-cat.is-pouncing {
+  animation: sp-pounce var(--pounce-dur) var(--pounce-ease);
+}
+@keyframes sp-pounce {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(var(--pounce-scale));
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* Every art layer fills the stage and is click-through by default; only the
+   painted cat body opts back into hit-testing (see [data-cat-hit]). */
+.sp-cat-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+[data-cat-hit] {
+  pointer-events: auto;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.sp-cat.is-dragging {
+  cursor: grabbing;
+}
+
+/* Eyes: crossfade open⇆closed for the blink, glide the pupils for the look.
+   Both animated properties are GPU-composited and hinted so the blink and the
+   near-continuous pupil glide never trigger a layer promotion mid-motion. */
+.sp-eyes-open,
+.sp-eyes-closed {
+  transition: opacity var(--blink-fade) ease;
+  will-change: opacity;
+}
+.sp-pupils {
+  transition: transform var(--look-fade) ease;
+  will-change: transform;
+}
+
+/* Tail: a slow sine-eased rock about its base. Duration + amplitude come in as
+   custom properties and are jittered per cycle so it never feels metronomic. */
+.sp-tail-pivot {
+  transform-box: view-box;
+  transform-origin: 147px 206px;
+  animation: sp-tail-sway var(--sway-dur) ease-in-out infinite;
+  will-change: transform;
+}
+@keyframes sp-tail-sway {
+  0% {
+    transform: rotate(calc(var(--tail-amp) * -1));
+  }
+  50% {
+    transform: rotate(var(--tail-amp));
+  }
+  100% {
+    transform: rotate(calc(var(--tail-amp) * -1));
+  }
+}
+/* The one-moment click whip: wider + faster, then it drops back to the sway. */
+.sp-tail-pivot.is-whipping {
+  animation: sp-tail-whip var(--whip-dur) ease-in-out infinite;
+}
+@keyframes sp-tail-whip {
+  0% {
+    transform: rotate(calc(var(--whip-amp) * -1));
+  }
+  50% {
+    transform: rotate(var(--whip-amp));
+  }
+  100% {
+    transform: rotate(calc(var(--whip-amp) * -1));
+  }
+}
+
+/* "Clipboard armed" reaction: a soft accent-tinted glow that breathes behind the
+   cat. Uses the shared --sp-accent so it matches the rest of the UI + theme. */
+.sp-cat-glow {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 50% 62%, rgb(var(--sp-accent) / 0.55), transparent 62%);
+  transition: opacity 240ms ease;
+  pointer-events: none;
+}
+.sp-cat-stage.is-armed .sp-cat-glow {
+  opacity: 1;
+  animation: sp-glow-pulse 1.8s ease-in-out infinite;
+}
+@keyframes sp-glow-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 0.7;
+    transform: scale(1.05);
+  }
+}
+
+/* Respect the OS "reduce motion" setting: keep the cat (and its blink) but drop
+   the continuous/large motions that could distract. */
+@media (prefers-reduced-motion: reduce) {
+  .sp-tail-pivot,
+  .sp-cat.is-pouncing,
+  .sp-cat-stage.is-armed .sp-cat-glow {
+    animation: none !important;
+  }
+  .sp-cat {
+    transition: none;
+  }
+  /* Those motions are off now — don't hold idle GPU layers for them. */
+  .sp-cat,
+  .sp-tail-pivot {
+    will-change: auto;
+  }
+}

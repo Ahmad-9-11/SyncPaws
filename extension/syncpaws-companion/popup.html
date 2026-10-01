@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>SyncPaws Companion</title>
+  <style>
+    body {
+      width: 260px;
+      padding: 16px;
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #111317;
+      color: #f3f4f6;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #232730;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .provider-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      background: #1e222b;
+      border: 1px solid #2e3340;
+      border-radius: 8px;
+      color: #e5e7eb;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover {
+      background: #282d39;
+      border-color: #6366f1;
+    }
+    .status {
+      font-size: 11px;
+      margin-top: 10px;
+      text-align: center;
+      color: #9ca3af;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span style="font-size: 18px;">🐾</span>
+    <span class="title">SyncPaws Companion</span>
+  </div>
+  <div class="provider-list">
+    <button class="btn" data-provider="chatgpt">
+      <span>Sync ChatGPT</span>
+      <span>↗</span>
+    </button>
+    <button class="btn" data-provider="claude">
+      <span>Sync Claude</span>
+      <span>↗</span>
+    </button>
+    <button class="btn" data-provider="gemini">
+      <span>Sync Gemini</span>
+      <span>↗</span>
+    </button>
+  </div>
+  <div class="status" id="status-msg">Click to link session to SyncPaws</div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,166 @@
+================================================================================
+                                SYNCPAWS
+               One search bar for everyone you message.
+================================================================================
+
+1. PROJECT OVERVIEW
+--------------------------------------------------------------------------------
+SyncPaws is a modern, lightweight desktop tray application designed to unify
+contact search, messaging, media sharing, and multi-model AI workflows across
+multiple platforms into a single, cohesive interface.
+
+Instead of juggling multiple desktop apps and browser tabs (WhatsApp, Instagram,
+Telegram, Discord, Slack), SyncPaws lets you hit a global shortcut (Ctrl+Shift+K),
+instantly find any contact across any connected platform via unified fuzzy
+search, and send text, voice notes, attachments, or copied screenshots directly
+to the right person.
+
+In addition to multi-platform messaging, SyncPaws features an integrated AI
+Workspace supporting multiple frontier LLM providers (Google Gemini, OpenAI,
+Anthropic, OpenRouter) with seamless mid-thread model switching and local
+credential encryption.
+
+The app also features a playful, interactive animated black cat desk mascot
+that watches your cursor movements and provides quick click-to-open access.
+
+Key Philosophy:
+• Privacy by Design: Runs isolated web sessions locally on your machine.
+• Zero Cloud Relay: SyncPaws never reads, stores, or uploads message contents.
+• Lightning Fast: Global keyboard shortcut activation and fluid hotkeys.
+
+
+2. CORE TECH STACK & ARCHITECTURE
+--------------------------------------------------------------------------------
+• Framework & Runtime : Electron + TypeScript + React + Vite
+• Styling             : Tailwind CSS (modern sleek dark/light theme)
+• State Management    : Zustand
+• Architecture        : Multi-process (Main process composition root, typed IPC
+                        handlers, narrow ContextBridge preloads, and isolated
+                        renderer windows)
+• Security & Privacy  : Encrypted API key storage using OS safeStorage, isolated
+                        Electron partition sessions (persist:<id>) per platform.
+
+
+3. SCREENSHOT & ASSET BREAKDOWN (Sync-Paws-Details)
+--------------------------------------------------------------------------------
+
+[01] Software-Icon.png - Brand Identity & Mascot
+--------------------------------------------------------------------------------
+• Description: The official application icon and mascot avatar.
+• Visuals    : Features a minimalist, sleek silhouette of a stylized black cat
+               with expressive, oversized white eyes and a curved tail.
+• Role       : Acts as the visual identity of SyncPaws, representing both the
+               brand and the floating desktop mascot companion that lives on
+               the screen.
+
+[02] Overview-1.png - Universal Quick Search & Clipboard Send Overlay
+--------------------------------------------------------------------------------
+• Description: The primary quick-launch overlay accessed via global hotkey.
+• Visuals & Features:
+  - Top search bar with placeholder: "Search people & chats..."
+  - Mascot quick-toggle paw icon and Settings gear icon in the top header.
+  - Automatic Clipboard Detection: Displays an "Image ready to send" preview
+    banner with image dimensions and file size (e.g., 128 x 135 · 15 KB).
+  - Recent Contacts Feed: Shows chronological recent chats across platforms with
+    color-coded platform badges (e.g., green WhatsApp badge, gradient Instagram
+    badge), timestamps ("now", "2m", "3m", "4m"), and selection controls.
+  - Bottom Quick Message Bar: Direct input box ("Message Ahmad...") with an
+    attachment button for instant sending without opening the full chat app.
+  - Desk Mascot Companion: The black cat mascot sits beside the window, tracking
+    user interaction.
+
+[03] Chat-2.png - In-App Quick Chat & Rich Media Messaging
+--------------------------------------------------------------------------------
+• Description: Dedicated lightweight quick-chat thread interface with a contact.
+• Visuals & Features:
+  - Header: Contact avatar, name ("Ahmad"), connected platform indicator
+    ("WhatsApp"), search within chat, pop-out / expand icon, and close button.
+  - Interactive Conversation Stream:
+    * Audio / Voice Note Player: Waveform visualizer with play/pause button,
+      duration counter (0:03), speed toggling (1x), and delivery checkmarks.
+    * Outgoing message bubbles in brand green with timestamps and delivery status.
+    * Incoming message bubbles ("Great wbu?") with contact name and timestamp.
+  - Rich Compose Bar: Includes emoji picker, attachment / photo uploader, voice
+    note record button, auto-expanding text box, and send action button.
+  - Floating Mascot: Interactive desk mascot resting beside the conversation.
+
+[04] Ai-3.png - SyncPaws AI Workspace & Multi-Model Chat
+--------------------------------------------------------------------------------
+• Description: Integrated AI conversation workspace with mid-thread model switching.
+• Visuals & Features:
+  - Sidebar: "+ New chat" button with conversation history thread list
+    (e.g., "New Conversation" · 11:31 PM · 2 msgs).
+  - Multi-Model Message Thread:
+    * User prompt bubble ("hey").
+    * AI Assistant response labeled with active model: "Gemini · gemini-3.5-flash".
+  - Model Selector & Input Area:
+    * Bottom prompt field: "Ask anything, switch models anytime...".
+    * Dynamic dropdown model switcher (showing "Google Gemini · Gemini 3.5 Flash").
+    * Quick submit action button.
+  - Context Preservation: Enables switching between different AI models within
+    the same conversation thread without losing previous context.
+
+[05] Models-4.png - AI Workspace Providers & Key Management
+--------------------------------------------------------------------------------
+• Description: Configuration settings for AI providers and LLM model catalogs.
+• Visuals & Features:
+  - Header: "SyncPaws - One search bar for everyone you message."
+  - AI Workspace Providers List:
+    * OpenAI: Status "Connected", models listed (GPT-4o, o1, o3-mini, GPT-4 Turbo,
+      gpt-4o-2024-05-13, gpt-4o-mini, +26 more), "Change Key" & "Disconnect" actions.
+    * Anthropic: Status "Not configured", models supported (Claude 3.7 Sonnet,
+      Claude 3.5 Sonnet, Haiku), "Connect" action button.
+    * OpenRouter: Status "Not configured", models supported (Llama 3.3,
+      DeepSeek R1/V3, Mistral, and 100+ models), "Connect" action button.
+    * Google Gemini: Status "Connected", models listed (Gemini 2.0 Flash,
+      Gemini 2.0 Pro, Gemini 1.5 Pro, Gemma 4 26B, Gemma 4 31B, +27 more),
+      "Change Key" & "Disconnect" actions.
+  - Security Notice: "Connect your AI accounts with encrypted API keys stored
+    locally via OS safeStorage. SyncPaws enables continuous conversation threads
+    where you can switch between any of these models mid-thread without losing
+    context."
+
+[06] Platform-5.png - Messaging Platform Integrations
+--------------------------------------------------------------------------------
+• Description: Messaging platforms management panel.
+• Visuals & Features:
+  - Supported Platforms List:
+    * WhatsApp: Status "Connected", "Open" web view button, "Log out" button,
+      active master toggle (ON).
+    * Instagram: Status "Connected", "Open" web view button, "Log out" button,
+      active master toggle (ON).
+    * Telegram: Status "Connecting...", "Open" web view button, "Log out" button,
+      active master toggle (ON).
+    * Discord: Status "Coming soon", disabled toggle (OFF).
+    * Slack: Status "Coming soon", disabled toggle (OFF).
+  - Session Isolation & Privacy Notice: "Each platform runs in its own isolated,
+    logged-in session stored locally by your OS. SyncPaws never reads or uploads
+    your messages."
+
+[07] Setting-6.png - General Preferences, Shortcuts & Notification Controls
+--------------------------------------------------------------------------------
+• Description: General application preferences and priority notifications setup.
+• Visuals & Features:
+  - General Settings:
+    * Appearance: Theme mode switcher [Auto | Light | Dark] (Dark active).
+    * Global Shortcut: Configurable system-wide hotkey [Ctrl + Shift + K]
+      ("Press this anywhere to open SyncPaws.").
+    * Launch at Login: Automatic startup switch on user sign-in.
+    * Focus Mode: Toggle switch to suppress popups, shortcut, and tray notifications.
+    * Desk Mascot: Toggle switch ("Show the floating cat that opens SyncPaws when tapped.").
+    * Recent Contacts Limit: Number stepper [- 8 +] to configure recent chat display count.
+  - Notifications & Priority Contacts:
+    * Notification Mode: Granular modes [All Contacts | Priority Only | Off].
+    * Add Priority Contact: Search input to tag specific contacts or @handles
+      (e.g., Noaman, @nomiherex00) for priority alert filtering.
+
+
+4. SUMMARY OF CORE CAPABILITIES
+--------------------------------------------------------------------------------
+1. Unified Search: Global fuzzy search across all active chat platforms.
+2. Quick Clipboard Send: Instant detection of clipboard images with one-click send.
+3. Embedded Quick-Chat: Full inline messaging with voice notes, media, and emojis.
+4. AI Workspace: Integrated frontier AI models (Gemini, Claude, GPT, DeepSeek).
+5. Floating Desk Mascot: Interactive desktop companion with cursor tracking.
+6. Local Privacy & Security: OS safeStorage key encryption and isolated partitions.
+================================================================================
