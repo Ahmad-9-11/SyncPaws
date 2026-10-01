@@ -665,6 +665,109 @@ export class InstagramAdapter extends BasePlatformAdapter {
     })
   }
 
+  async sendVoiceNote(chatId: string, audioDataUrl: string, duration?: string): Promise<void> {
+    return this.withSendPriority(() => this.runSendVoiceNote(chatId, audioDataUrl, duration))
+  }
+
+  private async runSendVoiceNote(chatId: string, audioDataUrl: string, _duration?: string): Promise<void> {
+    await this.navigateToChat(chatId)
+
+    this.log.info(`instagram: voice note sending initiated for chat ${chatId}`)
+
+    // 1. Check for Instagram's native voice clip / microphone button
+    const micSelector = 'pick(["div[role=\'button\'] svg[aria-label*=\'Voice\' i]", "svg[aria-label*=\'Voice\' i]", "svg[aria-label*=\'Audio\' i]", "button[aria-label*=\'Voice\' i]", "button[aria-label*=\'Audio\' i]"])'
+
+    const hasMic = await this.run<boolean>(
+      `return !!${micSelector};`,
+      { fallback: false, degradeOnError: false, label: 'instagram-vn: check mic' }
+    )
+
+    if (hasMic) {
+      const streamReady = await this.run<boolean>(
+        `try {
+           window.__sp_audioCtx = window.__sp_audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+           if (window.__sp_audioCtx.state === 'suspended') {
+             await window.__sp_audioCtx.resume();
+           }
+           const audio = new Audio(${this.q(audioDataUrl)});
+           audio.crossOrigin = 'anonymous';
+           const dest = window.__sp_audioCtx.createMediaStreamDestination();
+           const src = window.__sp_audioCtx.createMediaElementSource(audio);
+           src.connect(dest);
+           window.__sp_voiceStream = dest.stream;
+           window.__sp_audioEl = audio;
+
+           if (!window.__sp_gum_hooked) {
+             window.__sp_gum_hooked = true;
+             const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+             navigator.mediaDevices.getUserMedia = async function(constraints) {
+               if (constraints && constraints.audio && window.__sp_voiceStream) {
+                 return window.__sp_voiceStream;
+               }
+               return origGUM(constraints);
+             };
+           }
+           return true;
+         } catch (err) {
+           console.error('Audio stream setup error', err);
+           return false;
+         }`,
+        { fallback: false, degradeOnError: false, label: 'ig-vn: setup audio stream' }
+      )
+
+      if (streamReady) {
+        const clicked = await this.clickElement(micSelector, { timeoutMs: 3000, label: 'ig-vn: click mic' })
+        if (clicked) {
+          await this.run(
+            `if (window.__sp_audioEl) {
+               window.__sp_audioEl.currentTime = 0;
+               window.__sp_audioEl.play().catch(console.error);
+             }`,
+            { fallback: undefined, degradeOnError: false, label: 'ig-vn: play stream' }
+          )
+
+          const durationSec = await this.run<number>(
+            `return new Promise(resolve => {
+               if (!window.__sp_audioEl) return resolve(2);
+               if (window.__sp_audioEl.duration && isFinite(window.__sp_audioEl.duration) && window.__sp_audioEl.duration > 0) {
+                 return resolve(window.__sp_audioEl.duration);
+               }
+               window.__sp_audioEl.onloadedmetadata = () => resolve(window.__sp_audioEl.duration || 2);
+               setTimeout(() => resolve(2), 1000);
+             });`,
+            { fallback: 2, degradeOnError: false }
+          )
+
+          const waitMs = Math.min(Math.max(Math.round(durationSec * 1000), 1200), 60000)
+          await this.settle(waitMs + 300)
+
+          const sendSelector = 'pick(["div[role=\'button\'][aria-label*=\'Send\' i]", "svg[aria-label*=\'Send\' i]", "button[type=\'submit\']", "button[aria-label*=\'Send\' i]"])'
+          const sent = await this.clickElement(sendSelector, { timeoutMs: 3000, label: 'ig-vn: click send' })
+          if (!sent) {
+            await this.pressKey('Enter')
+          }
+          await this.settle(500)
+          this.log.info('instagram: native voice note sent via PTT stream')
+          return
+        }
+      }
+    }
+
+    // 2. High-reliability fallback: inject audio file directly via paste & drop
+    this.log.info('instagram: sending voice note via audio file attachment fallback')
+    const ok = await this.pasteAudioAndSend({
+      composer: SEL.composer,
+      audioDataUrl,
+      sendSelector: SEL.sendButton.join(','),
+      settleMs: 1200,
+      label: 'instagram'
+    })
+
+    if (!ok) {
+      throw new Error('Instagram: could not transmit the voice note')
+    }
+  }
+
   /**
    * Best-effort, non-blocking: get the view onto `threadId` before a send needs
    * it. Deliberately not awaited — the read must stay fast — and deliberately not

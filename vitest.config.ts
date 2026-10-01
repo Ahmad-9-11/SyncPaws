@@ -22,6 +22,5 @@ export default defineConfig({
       include: ['src/shared/**/*.ts'],
       exclude: ['src/shared/**/*.test.ts']
     }
-  },
-  css: false
+  }
 })
