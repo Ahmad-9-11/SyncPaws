@@ -438,18 +438,6 @@ function WebSessionCard({
     }
   }
 
-  const handleDisconnect = async (): Promise<void> => {
-    setBusy(true)
-    try {
-      await window.syncpaws.ai.disconnectProvider(provider.providerId)
-      await onRefresh()
-    } catch {
-      // ignore
-    } finally {
-      setBusy(false)
-    }
-  }
-
   const handleClearSession = async (): Promise<void> => {
     if (!window.confirm(`Are you sure you want to remove all local session cookies and partition data for ${meta.name}? You will need to sign in again.`)) {
       return
@@ -458,6 +446,25 @@ function WebSessionCard({
     try {
       await window.syncpaws.ai.clearSessionData(provider.providerId)
       await onRefresh()
+    } catch {
+      // ignore
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSignOut = async (): Promise<void> => {
+    if (!window.confirm(`Sign out of ${meta.name}? This will clear your stored session cookies so you can log into another account or disconnect.`)) {
+      return
+    }
+    setBusy(true)
+    try {
+      try {
+        await window.syncpaws.ai.disconnectProvider(provider.providerId)
+      } catch {}
+      await window.syncpaws.ai.clearSessionData(provider.providerId)
+      await onRefresh()
+      setSuccessNotice(`Signed out of ${meta.name}. You can now sign in with a different account.`)
     } catch {
       // ignore
     } finally {
@@ -664,25 +671,26 @@ function WebSessionCard({
         </div>
 
         <div className="flex items-center gap-2">
-          {isConnected && (
+          {isConnected ? (
             <button
               type="button"
-              onClick={handleDisconnect}
+              onClick={handleSignOut}
+              disabled={busy}
+              className="text-fine font-medium text-red-500/90 hover:text-red-500 hover:bg-red-500/10 transition-colors px-2.5 py-1 rounded-lg"
+              title={`Sign out of ${meta.name} to switch accounts or reset your session`}
+            >
+              Sign Out / Switch Account
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleClearSession}
               disabled={busy}
               className="text-fine font-medium text-fg-subtle hover:text-fg transition-colors px-2 py-1"
             >
-              Disconnect
+              Clear Session Cache
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={handleClearSession}
-            disabled={busy}
-            className="text-fine font-medium text-red-500/80 hover:text-red-500 transition-colors px-2 py-1"
-          >
-            Clear Local Data
-          </button>
         </div>
       </div>
     </div>

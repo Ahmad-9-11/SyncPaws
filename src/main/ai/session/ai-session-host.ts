@@ -72,11 +72,7 @@ export class AiSessionHost {
     if (
       !current ||
       current === 'about:blank' ||
-      !current.includes(providerId) ||
-      current.includes('/login') ||
-      current.includes('reauth=1') ||
-      current === 'https://chatgpt.com/' ||
-      current === 'https://chatgpt.com'
+      !current.includes(providerId)
     ) {
       void surface.loadURL(targetUrl)
     }
@@ -134,9 +130,6 @@ export class AiSessionHost {
         if (this.loginPollTimer) clearInterval(this.loginPollTimer)
         this.loginPollTimer = null
         this.onLoginDetected?.(providerId)
-        setTimeout(() => {
-          this.hide()
-        }, 1500)
       }
     }, 1500)
   }

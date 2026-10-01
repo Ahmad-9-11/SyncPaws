@@ -833,18 +833,45 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
    * rather than assumed, so a failed open can't silently send to the wrong chat.
    */
   protected async navigateToChat(chatId: string): Promise<void> {
-    if (await this.chatIsOpen(chatId)) return
+    if (await this.chatIsOpen(chatId, true)) return
 
     if (this.activeNavPromise && this.activeNavChatId === chatId) {
       await this.activeNavPromise
-      if (await this.chatIsOpen(chatId)) return
+      if (await this.chatIsOpen(chatId, true)) return
     }
 
     const runNav = async (): Promise<void> => {
-      // Clear any prior search state first
-      await this.resetSearch()
-      await this.settle(120)
+      // 1. FAST PATH: Check if the target chat is ALREADY visible in recent chats (#pane-side)
+      const findVisibleRowExpr = `(() => {
+        const clean = (s) => (s || '').toLowerCase().replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ').replace(/\\s+/g, ' ').trim();
+        const want = clean(${this.q(chatId)});
+        const wantDigits = ${this.q(chatId)}.replace(/\\D/g, '');
+        const rows = $$(${this.q(SEL.row)});
+        for (const r of rows) {
+          const t = r.querySelector(${this.q(SEL.rowTitle)});
+          const title = clean(t ? (t.getAttribute('title') || text(t)) : '');
+          if (!title) continue;
+          if (title === want) return r;
+          if (wantDigits && wantDigits.length >= 7) {
+            const digits = title.replace(/\\D/g, '');
+            if (digits === wantDigits || digits.endsWith(wantDigits) || wantDigits.endsWith(digits)) return r;
+          }
+        }
+        return null;
+      })()`
 
+      const visibleRowExists = await this.run<boolean>(`Boolean(${findVisibleRowExpr})`, { fallback: false, label: 'whatsapp: check visible' })
+      if (visibleRowExists) {
+        const clicked = await this.clickElement(findVisibleRowExpr, { timeoutMs: 2500, label: 'whatsapp: click visible chat' })
+        if (clicked) {
+          for (let i = 0; i < 20; i++) {
+            if (await this.chatIsOpen(chatId, false)) return
+            await this.settle(80)
+          }
+        }
+      }
+
+      // 2. SEARCH PATH: Drive WhatsApp's search box without pre-cancelling
       const typed = await this.fillField({
         selectors: SEL.searchBox,
         text: chatId,
@@ -884,6 +911,10 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
         hit = titled.find((x) => x.cleanTitle.startsWith(want) || want.startsWith(x.cleanTitle));
         if (hit) return hit.r;
 
+        // 4. Substring match
+        hit = titled.find((x) => x.cleanTitle.includes(want));
+        if (hit) return hit.r;
+
         return null;
       })()`
 
@@ -911,7 +942,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       // Wait up to 4s and verify that the target chat actually opened in the header
       let opened = false
       for (let i = 0; i < 35; i++) {
-        opened = await this.chatIsOpen(chatId)
+        opened = await this.chatIsOpen(chatId, false)
         if (opened) break
         await this.settle(100)
       }
@@ -1155,11 +1186,12 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     super.dispose()
   }
 
-  private async chatIsOpen(chatId: string): Promise<boolean> {
+  private async chatIsOpen(chatId: string, strict = true): Promise<boolean> {
     return this.run<boolean>(
       `const clean = (s) => (s || '').toLowerCase().replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ').replace(/\\s+/g, ' ').trim();
        const want = clean(${this.q(chatId)});
        const wantDigits = ${this.q(chatId)}.replace(/\\D/g, '');
+       const isStrict = ${strict ? 'true' : 'false'};
        const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
        if (!main) return false;
 
@@ -1168,8 +1200,9 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
        if (header) {
          const titleEl = header.querySelector('span[title], div[title], h2, [data-testid="conversation-info-header-chat-title"]');
          const titleText = clean(titleEl ? (titleEl.getAttribute('title') || text(titleEl)) : '');
-         if (titleText && (titleText === want || titleText.startsWith(want) || want.startsWith(titleText))) {
-           return true;
+         if (titleText) {
+           if (titleText === want) return true;
+           if (!isStrict && (titleText.startsWith(want) || want.startsWith(titleText))) return true;
          }
          if (wantDigits && wantDigits.length >= 7) {
            const titleDigits = titleText.replace(/\\D/g, '');

@@ -15,8 +15,11 @@ import {
 import type { CredentialManager } from './CredentialManager'
 import type { AIProvider } from './providers/types'
 import { ChatGptProvider } from './providers/chatgpt/adapter'
+import { CHATGPT_DEFINITION } from './providers/chatgpt/definition'
 import { ClaudeProvider } from './providers/claude/adapter'
+import { CLAUDE_DEFINITION } from './providers/claude/definition'
 import { GeminiProvider } from './providers/gemini/adapter'
+import { GEMINI_DEFINITION } from './providers/gemini/definition'
 import { ApiTransportProvider } from './providers/api/ApiTransportProvider'
 import { API_PROVIDER_DEFINITIONS } from './providers/api/definitions'
 import { OpenAiApiTransport } from './providers/api/transports/openai'
@@ -60,11 +63,40 @@ export class ProviderRegistry {
   private initProviders(): void {
     this.providers.clear()
 
+    // Register bundled definitions with IntegrationManager so active/updated resolutions work
+    if (this.updates) {
+      try {
+        this.updates.register(CHATGPT_DEFINITION)
+        this.updates.register(CLAUDE_DEFINITION)
+        this.updates.register(GEMINI_DEFINITION)
+      } catch (err) {
+        log.warn('Failed to register bundled definitions with integration manager', err)
+      }
+    }
+
     // 1. Web-Session Providers (Primary)
     if (this.host) {
-      const gptDef = this.updates ? () => this.updates!.getDefinition('chatgpt') : undefined
-      const claudeDef = this.updates ? () => this.updates!.getDefinition('claude') : undefined
-      const geminiDef = this.updates ? () => this.updates!.getDefinition('gemini') : undefined
+      const gptDef = (): import('./providers/types').ProviderDefinition => {
+        try {
+          return this.updates ? this.updates.getDefinition('chatgpt') : CHATGPT_DEFINITION
+        } catch {
+          return CHATGPT_DEFINITION
+        }
+      }
+      const claudeDef = (): import('./providers/types').ProviderDefinition => {
+        try {
+          return this.updates ? this.updates.getDefinition('claude') : CLAUDE_DEFINITION
+        } catch {
+          return CLAUDE_DEFINITION
+        }
+      }
+      const geminiDef = (): import('./providers/types').ProviderDefinition => {
+        try {
+          return this.updates ? this.updates.getDefinition('gemini') : GEMINI_DEFINITION
+        } catch {
+          return GEMINI_DEFINITION
+        }
+      }
 
       this.register(new ChatGptProvider(this.host, logger.scoped('chatgpt'), gptDef))
       this.register(new ClaudeProvider(this.host, logger.scoped('claude'), claudeDef))

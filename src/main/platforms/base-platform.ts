@@ -151,7 +151,6 @@ const IN_PAGE_PRELUDE = /* js */ `
         const target = el.querySelector('p.selectable-text, p, span[data-lexical-text="true"], span') || el;
         const range = document.createRange();
         range.selectNodeContents(target);
-        range.collapse(false);
         const sel = window.getSelection();
         if (sel) {
           sel.removeAllRanges();
