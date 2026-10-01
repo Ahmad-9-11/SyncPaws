@@ -607,7 +607,7 @@ function WebSessionCard({
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent text-white hover:bg-accent-hover text-fine font-semibold transition-colors shadow-2xs disabled:opacity-50"
               >
                 {busy ? <SpinnerIcon size={14} /> : <OpenIcon size={14} />}
-                <span>{isExpired ? 'Reconnect in Chrome ↗' : 'Sign in in Chrome ↗'}</span>
+                <span>{isExpired ? 'Reconnect Session' : 'Sign in'}</span>
               </button>
               <button
                 type="button"
@@ -632,11 +632,11 @@ function WebSessionCard({
                 type="button"
                 onClick={() => handleSignIn()}
                 disabled={busy}
-                title="Open session view in Chrome"
+                title="Manage session in SyncPaws"
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 text-fine font-medium text-fg transition-colors border border-line/60"
               >
                 <OpenIcon size={14} />
-                <span>Open in Chrome ↗</span>
+                <span>Manage Session</span>
               </button>
             </>
           )}

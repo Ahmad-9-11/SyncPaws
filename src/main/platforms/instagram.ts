@@ -669,7 +669,7 @@ export class InstagramAdapter extends BasePlatformAdapter {
     return this.withSendPriority(() => this.runSendVoiceNote(chatId, audioDataUrl, duration))
   }
 
-  private async runSendVoiceNote(chatId: string, audioDataUrl: string, _duration?: string): Promise<void> {
+  private async runSendVoiceNote(chatId: string, audioDataUrl: string, durationStr?: string): Promise<void> {
     await this.navigateToChat(chatId)
 
     this.log.info(`instagram: voice note sending initiated for chat ${chatId}`)
@@ -683,19 +683,25 @@ export class InstagramAdapter extends BasePlatformAdapter {
     )
 
     if (hasMic) {
-      const streamReady = await this.run<boolean>(
+      const streamRes = await this.run<{ ok: boolean; duration: number }>(
         `try {
            window.__sp_audioCtx = window.__sp_audioCtx || new (window.AudioContext || window.webkitAudioContext)();
            if (window.__sp_audioCtx.state === 'suspended') {
              await window.__sp_audioCtx.resume();
            }
-           const audio = new Audio(${this.q(audioDataUrl)});
-           audio.crossOrigin = 'anonymous';
+
+           const dataUrl = ${this.q(audioDataUrl)};
+           const comma = dataUrl.indexOf(',');
+           const binary = atob(dataUrl.slice(comma + 1));
+           const bytes = new Uint8Array(binary.length);
+           for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+
+           const audioBuffer = await window.__sp_audioCtx.decodeAudioData(bytes.buffer.slice(0));
+           window.__sp_audioBuffer = audioBuffer;
+
            const dest = window.__sp_audioCtx.createMediaStreamDestination();
-           const src = window.__sp_audioCtx.createMediaElementSource(audio);
-           src.connect(dest);
+           window.__sp_voiceDest = dest;
            window.__sp_voiceStream = dest.stream;
-           window.__sp_audioEl = audio;
 
            if (!window.__sp_gum_hooked) {
              window.__sp_gum_hooked = true;
@@ -707,39 +713,51 @@ export class InstagramAdapter extends BasePlatformAdapter {
                return origGUM(constraints);
              };
            }
-           return true;
+           return { ok: true, duration: audioBuffer.duration };
          } catch (err) {
            console.error('Audio stream setup error', err);
-           return false;
+           return { ok: false, duration: 0 };
          }`,
-        { fallback: false, degradeOnError: false, label: 'ig-vn: setup audio stream' }
+        { fallback: { ok: false, duration: 0 }, degradeOnError: false, label: 'ig-vn: setup audio stream' }
       )
 
-      if (streamReady) {
+      if (streamRes.ok) {
         const clicked = await this.clickElement(micSelector, { timeoutMs: 3000, label: 'ig-vn: click mic' })
         if (clicked) {
           await this.run(
-            `if (window.__sp_audioEl) {
-               window.__sp_audioEl.currentTime = 0;
-               window.__sp_audioEl.play().catch(console.error);
-             }`,
-            { fallback: undefined, degradeOnError: false, label: 'ig-vn: play stream' }
-          )
-
-          const durationSec = await this.run<number>(
-            `return new Promise(resolve => {
-               if (!window.__sp_audioEl) return resolve(2);
-               if (window.__sp_audioEl.duration && isFinite(window.__sp_audioEl.duration) && window.__sp_audioEl.duration > 0) {
-                 return resolve(window.__sp_audioEl.duration);
+            `try {
+               if (window.__sp_audioCtx && window.__sp_audioBuffer && window.__sp_voiceDest) {
+                 if (window.__sp_audioCtx.state === 'suspended') {
+                   await window.__sp_audioCtx.resume();
+                 }
+                 if (window.__sp_currentSource) {
+                   try { window.__sp_currentSource.stop(); } catch {}
+                 }
+                 const source = window.__sp_audioCtx.createBufferSource();
+                 source.buffer = window.__sp_audioBuffer;
+                 source.connect(window.__sp_voiceDest);
+                 window.__sp_currentSource = source;
+                 source.start(0);
+                 return true;
                }
-               window.__sp_audioEl.onloadedmetadata = () => resolve(window.__sp_audioEl.duration || 2);
-               setTimeout(() => resolve(2), 1000);
-             });`,
-            { fallback: 2, degradeOnError: false }
+               return false;
+             } catch (e) {
+               console.error('AudioBuffer playback error', e);
+               return false;
+             }`,
+            { fallback: false, degradeOnError: false, label: 'ig-vn: play stream' }
           )
 
-          const waitMs = Math.min(Math.max(Math.round(durationSec * 1000), 1200), 60000)
-          await this.settle(waitMs + 300)
+          let parsedSec = 0
+          if (durationStr) {
+            const parts = durationStr.split(':').map((p) => parseInt(p, 10))
+            if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+              parsedSec = parts[0] * 60 + parts[1]
+            }
+          }
+          const durationSec = streamRes.duration > 0 ? streamRes.duration : (parsedSec > 0 ? parsedSec : 3)
+          const waitMs = Math.min(Math.max(Math.round(durationSec * 1000), 1200), 120000)
+          await this.settle(waitMs + 450)
 
           const sendSelector = 'pick(["div[role=\'button\'][aria-label*=\'Send\' i]", "svg[aria-label*=\'Send\' i]", "button[type=\'submit\']", "button[aria-label*=\'Send\' i]"])'
           const sent = await this.clickElement(sendSelector, { timeoutMs: 3000, label: 'ig-vn: click send' })

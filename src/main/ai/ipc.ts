@@ -144,7 +144,9 @@ export function registerAiIpc(deps: AiIpcDeps): void {
   })
 
   handle(Invoke.AiProvidersRevealLogin, async (req) => {
-    if (deps.authBridge) {
+    if (deps.host) {
+      deps.host.revealForLogin(req.providerId)
+    } else if (deps.authBridge) {
       await deps.authBridge.openInChrome(req.providerId)
     }
   })

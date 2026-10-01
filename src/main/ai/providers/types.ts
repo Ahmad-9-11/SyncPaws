@@ -28,6 +28,14 @@ import type {
   AiTransportKind
 } from '@shared/types'
 
+export type {
+  AiModelOption,
+  AiSessionState,
+  ContextPackage,
+  ProviderCapabilities,
+  AiTransportKind
+}
+
 /** What an adapter reports about its session, without exposing any of it. */
 export interface ProviderSessionStatus {
   state: AiSessionState

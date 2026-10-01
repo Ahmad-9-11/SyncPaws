@@ -313,15 +313,16 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
        if (!main) return [];
 
-       // Helper to convert in-page blob / canvas images to base64 data URLs
+       // Helper to convert in-page blob / canvas images to base64 data URLs with DOM-level cache
        const imgToDataUrl = (img) => {
          if (!img) return '';
+         if (img.dataset && img.dataset.spDataUrl) return img.dataset.spDataUrl;
          const src = img.currentSrc || img.src || '';
          if (src.startsWith('data:')) return src;
          try {
            if (!img.complete || !img.naturalWidth) return src.startsWith('http') ? src : '';
            const canvas = document.createElement('canvas');
-           const maxDim = 360;
+           const maxDim = 320;
            let w = img.naturalWidth || 200;
            let h = img.naturalHeight || 200;
            if (w > maxDim || h > maxDim) {
@@ -332,7 +333,9 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
            const ctx = canvas.getContext('2d');
            if (!ctx) return src.startsWith('http') ? src : '';
            ctx.drawImage(img, 0, 0, w, h);
-           return canvas.toDataURL('image/jpeg', 0.85);
+           const res = canvas.toDataURL('image/jpeg', 0.82);
+           if (img.dataset && res) img.dataset.spDataUrl = res;
+           return res;
          } catch (e) { return src.startsWith('http') ? src : ''; }
        };
 
@@ -544,7 +547,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
           const rawTextNode = textEl && (!quoteEl || !quoteEl.contains(textEl)) ? textEl : el;
           
           const clone = rawTextNode.cloneNode(true);
-          // Remove quote elements, timestamp containers, checkmarks, reaction badges, and tail artifacts
+          // Remove quote elements, timestamp containers, checkmarks, reaction badges, audio player controls, and tail artifacts
           clone.querySelectorAll([
             'div[role="button"][aria-label*="Quoted" i]',
             'div._amk4',
@@ -561,18 +564,25 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
             'span[data-icon]',
             'div[aria-label*="Reaction" i]',
             'button[aria-label*="reaction" i]',
+            'button[aria-label*="playback speed" i]',
+            'button[aria-label*="speed" i]',
             '[data-testid="tail-in"]',
-            '[data-testid="tail-out"]'
+            '[data-testid="tail-out"]',
+            '[data-testid*="audio"]',
+            '[data-testid*="ptt"]',
+            '[data-icon*="audio"]',
+            '[data-icon*="ptt"]'
           ].join(',')).forEach((n) => n.remove());
 
           const cloneSelectable = clone.querySelector('.selectable-text.copyable-text, span.selectable-text, .copyable-text, span._ao3e, span[data-lexical-text="true"]');
           body = (cloneSelectable ? text(cloneSelectable) : text(clone));
 
-          // Clean up icon class artifacts, delivery labels, and trailing/embedded timestamps
+          // Clean up icon class artifacts, playback speed badges (1x, 1×, 1.5x, 1.5×, 2x, 2×), delivery labels, and trailing/embedded timestamps
           body = body
             .replace(/wds-ic-[a-z0-9-_]+/gi, '')
             .replace(/ic-[a-z0-9-_]+/gi, '')
-            .replace(/\b(1\.5x|2x|1x)\b/gi, '')
+            .replace(/(?:^|\s)(?:1(?:\.5)?|2)\s*[xX\u00D7](?:\s|$)/g, ' ')
+            .replace(/\b(?:1\.5x|2x|1x)\b/gi, '')
             .replace(/(?:[\s\u00A0\u202F]|\b)?\d{1,2}:\d{2}(?:[\s\u00A0\u202F]*[AP]M)?\s*$/i, '')
             .replace(/(?:[\s\u00A0\u202F]|\b)?\d{1,2}[\s\u00A0\u202F]*[AP]M\s*$/i, '')
             .replace(/^\[\d{1,2}:\d{2}.*?\]\s*.*?:/gi, '')
@@ -588,11 +598,21 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
             }
           }
 
-          const hasRealText = Boolean(body && body.length > 0);
-
-          // 2. Strict Voice Note / Audio detection: only valid if there is an audio tag / explicit PTT button AND NO text
+          // Strict Voice Note / Audio detection
           const hasAudioTag = !!el.querySelector('audio');
           const hasPttButton = !!el.querySelector('[data-icon="audio-play"], [data-icon="audio-pause"], [data-icon="ptt-play"], [data-icon="ptt-pause"], [data-testid="audio-play"], [data-testid="ptt-play"], [data-icon="ptt-draft"]');
+
+          // If message contains an audio tag or PTT button, strip remaining audio player artifacts (e.g. ":02", "0:02", ":021×", "1×")
+          if ((hasAudioTag || hasPttButton) && body) {
+            const isAudioArtifactOnly =
+              /^(?::?\d{1,2}(?::\d{2})?|\d{1,2}:\d{2})?\s*(?:(?:1(?:\.5)?|2)\s*[xX\u00D7])?$/i.test(body) ||
+              /^(?:1(?:\.5)?|2)\s*[xX\u00D7]\s*(?::?\d{1,2}(?::\d{2})?)?$/i.test(body);
+            if (isAudioArtifactOnly) {
+              body = '';
+            }
+          }
+
+          const hasRealText = Boolean(body && body.length > 0);
           const isVoice = !hasRealText && (hasAudioTag || hasPttButton);
 
           let audioDuration = '';
@@ -958,30 +978,36 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     })
   }
 
-  async sendVoiceNote(chatId: string, audioDataUrl: string): Promise<void> {
-    return this.withSendPriority(() => this.runSendVoiceNote(chatId, audioDataUrl))
+  async sendVoiceNote(chatId: string, audioDataUrl: string, duration?: string): Promise<void> {
+    return this.withSendPriority(() => this.runSendVoiceNote(chatId, audioDataUrl, duration))
   }
 
-  private async runSendVoiceNote(chatId: string, audioDataUrl: string): Promise<void> {
+  private async runSendVoiceNote(chatId: string, audioDataUrl: string, durationStr?: string): Promise<void> {
     await this.navigateToChat(chatId)
 
     this.log.info(`voice note: initiating native PTT streaming send for chat ${chatId}`)
 
     // ── 1. Hook getUserMedia & create virtual audio stream in page context ───
-    const streamReady = await this.run<boolean>(
+    const streamRes = await this.run<{ ok: boolean; duration: number }>(
       `try {
          window.__sp_audioCtx = window.__sp_audioCtx || new (window.AudioContext || window.webkitAudioContext)();
          if (window.__sp_audioCtx.state === 'suspended') {
            await window.__sp_audioCtx.resume();
          }
 
-         const audio = new Audio(${this.q(audioDataUrl)});
-         audio.crossOrigin = 'anonymous';
+         const dataUrl = ${this.q(audioDataUrl)};
+         const comma = dataUrl.indexOf(',');
+         const binary = atob(dataUrl.slice(comma + 1));
+         const bytes = new Uint8Array(binary.length);
+         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+
+         // Decode audio into PCM buffer so we get exact duration and pristine playback
+         const audioBuffer = await window.__sp_audioCtx.decodeAudioData(bytes.buffer.slice(0));
+         window.__sp_audioBuffer = audioBuffer;
+
          const dest = window.__sp_audioCtx.createMediaStreamDestination();
-         const src = window.__sp_audioCtx.createMediaElementSource(audio);
-         src.connect(dest);
+         window.__sp_voiceDest = dest;
          window.__sp_voiceStream = dest.stream;
-         window.__sp_audioEl = audio;
 
          if (!window.__sp_gum_hooked) {
            window.__sp_gum_hooked = true;
@@ -993,15 +1019,15 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
              return origGUM(constraints);
            };
          }
-         return true;
+         return { ok: true, duration: audioBuffer.duration };
        } catch (err) {
          console.error('Audio stream setup error', err);
-         return false;
+         return { ok: false, duration: 0 };
        }`,
-      { fallback: false, degradeOnError: false, label: 'wa-vn: setup audio stream' }
+      { fallback: { ok: false, duration: 0 }, degradeOnError: false, label: 'wa-vn: setup audio stream' }
     )
 
-    this.log.info(`voice note: audio stream initialized: ${streamReady}`)
+    this.log.info(`voice note: audio stream initialized: ${streamRes.ok} (pcm duration: ${streamRes.duration}s)`)
 
     // ── 2. Click WhatsApp's native microphone (PTT) button ───────────────────
     const pttBtnExpr = 'pick(["footer span[data-icon=\'ptt\']", "footer button[aria-label*=\'Voice\' i]", "span[data-icon=\'ptt\']", "span[data-icon=\'microphone\']", "[data-testid=\'ptt\']"])'
@@ -1012,31 +1038,41 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
 
       // ── 3. Play audio through the virtual microphone stream ───────────────
       await this.run(
-        `if (window.__sp_audioEl) {
-           window.__sp_audioEl.currentTime = 0;
-           window.__sp_audioEl.play().catch(console.error);
+        `try {
+           if (window.__sp_audioCtx && window.__sp_audioBuffer && window.__sp_voiceDest) {
+             if (window.__sp_audioCtx.state === 'suspended') {
+               await window.__sp_audioCtx.resume();
+             }
+             if (window.__sp_currentSource) {
+               try { window.__sp_currentSource.stop(); } catch {}
+             }
+             const source = window.__sp_audioCtx.createBufferSource();
+             source.buffer = window.__sp_audioBuffer;
+             source.connect(window.__sp_voiceDest);
+             window.__sp_currentSource = source;
+             source.start(0);
+             return true;
+           }
+           return false;
+         } catch (e) {
+           console.error('AudioBuffer playback error', e);
+           return false;
          }`,
-        { fallback: undefined, degradeOnError: false, label: 'wa-vn: play audio stream' }
+        { fallback: false, degradeOnError: false, label: 'wa-vn: play audio stream' }
       )
 
       // ── 4. Calculate duration and wait for playback to complete ───────────
-      const durationSec = await this.run<number>(
-        `return new Promise(resolve => {
-           if (!window.__sp_audioEl) return resolve(2);
-           if (window.__sp_audioEl.duration && isFinite(window.__sp_audioEl.duration) && window.__sp_audioEl.duration > 0) {
-             return resolve(window.__sp_audioEl.duration);
-           }
-           window.__sp_audioEl.onloadedmetadata = () => {
-             resolve(window.__sp_audioEl.duration || 2);
-           };
-           setTimeout(() => resolve(2), 1000);
-         });`,
-        { fallback: 2, degradeOnError: false }
-      )
-
-      const waitMs = Math.min(Math.max(Math.round(durationSec * 1000), 1200), 60000)
+      let parsedSec = 0
+      if (durationStr) {
+        const parts = durationStr.split(':').map((p) => parseInt(p, 10))
+        if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+          parsedSec = parts[0] * 60 + parts[1]
+        }
+      }
+      const durationSec = streamRes.duration > 0 ? streamRes.duration : (parsedSec > 0 ? parsedSec : 3)
+      const waitMs = Math.min(Math.max(Math.round(durationSec * 1000), 1200), 120000)
       this.log.info(`voice note: streaming audio for ${waitMs}ms`)
-      await this.settle(waitMs + 400)
+      await this.settle(waitMs + 450)
 
       // ── 5. Click WhatsApp's native green PTT Send button ──────────────────
       const pttSendExpr = 'pick(["span[data-icon=\'ptt-send\']", "footer [data-icon=\'ptt-send\']", "[data-testid=\'ptt-send\']", "span[data-icon=\'send\']", "button[aria-label*=\'Send\' i]"])'

@@ -33,6 +33,21 @@ export class GeminiProvider extends BaseWebSessionProvider {
   protected override extractConversationId(url: string): string | null {
     return parseGeminiConversationId(url)
   }
+
+  override async listModels(): Promise<import('../types').AiModelOption[]> {
+    return [
+      {
+        modelId: 'gemini-2.0-flash',
+        displayName: 'Gemini 2.0 Flash',
+        approxContextWindow: 1_000_000
+      },
+      {
+        modelId: 'gemini-1.5-pro',
+        displayName: 'Gemini 1.5 Pro',
+        approxContextWindow: 2_000_000
+      }
+    ]
+  }
 }
 
 export { GEMINI_CAPABILITIES, GEMINI_DEFINITION }

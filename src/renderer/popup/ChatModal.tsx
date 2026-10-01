@@ -209,6 +209,7 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
   const audioChunksRef = useRef<Blob[]>([])
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const recordingTimeRef = useRef(0)
+  const isStartingRecordingRef = useRef(false)
 
   const clipboardImage = usePopupStore((s) => s.clipboardImage)
   const theme = THEME_BY_PLATFORM[chat.platformId] || THEME_BY_PLATFORM.whatsapp
@@ -391,6 +392,9 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
               }
               if (loc.audioDuration && (!merged[matchIdx].audioDuration || merged[matchIdx].audioDuration === '0:18')) {
                 merged[matchIdx].audioDuration = loc.audioDuration
+              }
+              if (loc.replyTo && !merged[matchIdx].replyTo) {
+                merged[matchIdx].replyTo = loc.replyTo
               }
             } else {
               // Not echoed yet — keep the bubble on screen exactly where the user saw it.
@@ -637,8 +641,23 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
   }, [clipboardImage, sending, chat, cacheKey, scrollToBottom, loadMessages])
 
   const startRecording = useCallback(async () => {
+    if (isStartingRecordingRef.current || isRecording) return
+    isStartingRecordingRef.current = true
     try {
+      if (recordingTimerRef.current) {
+        clearInterval(recordingTimerRef.current)
+        recordingTimerRef.current = null
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try { mediaRecorderRef.current.stop() } catch {}
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!isMountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop())
+        return
+      }
+
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')
@@ -728,10 +747,13 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
       }, 1000)
     } catch {
       // Mic permission denied or unavailable
+    } finally {
+      isStartingRecordingRef.current = false
     }
-  }, [chat, scrollToBottom])
+  }, [chat, scrollToBottom, isRecording])
 
   const stopRecording = useCallback(() => {
+    isStartingRecordingRef.current = false
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop()
     }

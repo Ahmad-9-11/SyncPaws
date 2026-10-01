@@ -184,7 +184,7 @@ export function AiThread(): JSX.Element {
                 className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-accent text-white hover:bg-accent-hover text-fine font-semibold transition-colors shadow-2xs"
               >
                 <OpenIcon size={13} />
-                <span>Sign in in Chrome ↗</span>
+                <span>Sign in to {targetPresentation.displayName}</span>
               </button>
             )}
 

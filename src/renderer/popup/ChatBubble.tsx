@@ -109,8 +109,8 @@ export const ChatBubble = memo(function ChatBubble({
         </span>
       )}
 
-      {/* Bubble Container with Attached Actions */}
-      <div className="relative group/bubble max-w-[85%]">
+      {/* Bubble Container with Adjacent Actions */}
+      <div className={`relative group/bubble max-w-[88%] flex items-center gap-1.5 ${isOutgoing ? 'flex-row-reverse' : 'flex-row'}`}>
         {/* Main Bubble Card */}
         <div
           onDoubleClick={() => onReply?.(message)}
@@ -212,12 +212,10 @@ export const ChatBubble = memo(function ChatBubble({
           )}
         </div>
 
-        {/* Floating Hover Action Toolbar (Attached neatly to Bubble) */}
+        {/* Floating Hover Action Toolbar (Positioned neatly beside bubble) */}
         {showActions && (
           <div
-            className={`absolute -top-3.5 z-30 flex items-center gap-0.5 rounded-full bg-surface/95 dark:bg-[#202026]/95 px-1.5 py-0.5 shadow-lg border border-line/80 backdrop-blur-md transition-all animate-in fade-in zoom-in-95 duration-100 ${
-              isOutgoing ? 'right-2' : 'left-2'
-            }`}
+            className="z-30 flex items-center gap-0.5 rounded-full bg-surface/95 dark:bg-[#202026]/95 px-1.5 py-0.5 shadow-md border border-line/80 backdrop-blur-md shrink-0 animate-in fade-in zoom-in-95 duration-100"
           >
             {/* Quick React Heart */}
             <button

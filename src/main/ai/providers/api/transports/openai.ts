@@ -134,13 +134,14 @@ export class OpenAiApiTransport implements ApiTransportAdapter {
       const data = (await res.json()) as { data?: { id: string }[] }
       if (!data.data || !Array.isArray(data.data)) return OPENAI_DEFAULT_MODELS
 
-      const validPrefixes = ['gpt-4', 'o1', 'o3', 'chatgpt']
+      // Surface official flagship web models rather than dozens of dated API snapshots
+      const flagshipIds = new Set(['gpt-4o', 'gpt-4o-mini', 'o1', 'o1-mini', 'o3-mini', 'chatgpt-4o-latest'])
       const chatModels = data.data
-        .filter((m) => validPrefixes.some((p) => m.id.startsWith(p)) && !m.id.includes('realtime') && !m.id.includes('audio') && !m.id.includes('transcription'))
+        .filter((m) => flagshipIds.has(m.id))
         .map((m) => ({
           providerId: 'openai',
           modelId: m.id,
-          displayName: m.id,
+          displayName: m.id === 'gpt-4o' ? 'GPT-4o' : m.id === 'gpt-4o-mini' ? 'GPT-4o mini' : m.id === 'o1' ? 'o1' : m.id,
           capabilities: {
             vision: true,
             toolCalling: true,
