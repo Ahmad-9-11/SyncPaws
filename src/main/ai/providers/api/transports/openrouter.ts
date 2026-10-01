@@ -131,6 +131,7 @@ export class OpenRouterApiTransport implements ApiTransportAdapter {
   }
 
   async listModels(apiKey: string): Promise<ApiModelInfo[]> {
+    if (!apiKey?.trim()) return DEFAULT_MODELS
     try {
       const res = await fetch('https://openrouter.ai/api/v1/models', {
         headers: { Authorization: `Bearer ${apiKey.trim()}` }

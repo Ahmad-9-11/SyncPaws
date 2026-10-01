@@ -97,6 +97,7 @@ export class GoogleApiTransport implements ApiTransportAdapter {
   }
 
   async listModels(apiKey: string): Promise<ApiModelInfo[]> {
+    if (!apiKey?.trim()) return GEMINI_DEFAULT_MODELS
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey.trim()}`

@@ -122,6 +122,7 @@ export class OpenAiApiTransport implements ApiTransportAdapter {
   }
 
   async listModels(apiKey: string): Promise<ApiModelInfo[]> {
+    if (!apiKey?.trim()) return OPENAI_DEFAULT_MODELS
     try {
       const res = await fetch('https://api.openai.com/v1/models', {
         headers: {

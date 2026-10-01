@@ -7,6 +7,8 @@ node_modules/
 out/
 dist/
 *.tsbuildinfo
+electron.vite.config.*.mjs
+package-lock.json
 
 # Generated icon rasters — reproducible from the source SVG in
 # scripts/lib/cat-art.ts via `npm run assets:icons` (the package scripts run it
