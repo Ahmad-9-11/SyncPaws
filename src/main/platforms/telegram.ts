@@ -16,11 +16,32 @@
  * silently stops working, this SEL table is the first and usually only fix.
  */
 import { PLATFORM_META } from '@shared/defaults'
-import type { ClipboardImage, SearchResult } from '@shared/types'
-import { BasePlatformAdapter, type LoginState, type PlatformSurface } from './base-platform'
+import { parseChatListTime, resolveChatListTimes } from '@shared/recency'
+import type { ClipboardImage, OutgoingMedia, SearchResult } from '@shared/types'
+import {
+  ALL_CONTACTS_MAX,
+  ALL_CONTACTS_TIMEOUT_MS,
+  CHAT_WALK_SETTLE_MS,
+  BasePlatformAdapter,
+  type AllContactsOptions,
+  type LoginState,
+  type PlatformSurface
+} from './base-platform'
+import { IN_PAGE_SCROLL_RESTORE, IN_PAGE_SCROLL_STEP } from './in-page-scroll'
+import { IN_PAGE_TIME } from './in-page-time'
 
 /** The other web client, tried when the configured one fails to load. */
 const FALLBACK_URL = 'https://web.telegram.org/k/'
+
+/**
+ * Where the chat list lives, outermost first. Written to cover both web clients
+ * (/a/ and /k/) since this only has to name the right *container* — the walk
+ * measures them to find whichever node actually scrolls.
+ */
+const SCROLL_ROOTS = ['#LeftColumn', '.chat-list', '.chatlist-container', '#column-left'] as const
+
+/** Rows to read per step, above what either client keeps mounted. */
+const VIEWPORT_ROWS = 80
 
 const SEL = {
   loggedIn: [
@@ -68,6 +89,23 @@ const SEL = {
   openChatHeader: '#MiddleColumn .ChatInfo .title, .chat-info .peer-title, #topbar .peer-title'
 } as const
 
+/**
+ * Markup Telegram shows only once an attachment is staged — the send dialog's
+ * own file name and caption fields, plus the media thumbnail it renders in them.
+ *
+ * Scoped to the dialog's inner elements rather than to "a popup": Telegram Web
+ * renders dropdowns and context menus as popups too, so a bare `.popup` would be
+ * satisfied by chrome that is already on screen. These names only appear when
+ * there is genuinely a file waiting to be sent.
+ */
+const MEDIA_PREVIEW = [
+  '.popup .popup-item-media',
+  '.popup .popup-item-caption',
+  '.popup .file-name',
+  '.popup .document-name',
+  '.Modal .file-name'
+] as const
+
 interface RawRow {
   chatId: string
   name: string
@@ -77,10 +115,23 @@ interface RawRow {
   avatarUrl: string
   unread: boolean
   rank: number
+  /**
+   * The row's timestamp **label** as rendered ("14:32", "Yesterday"), or `''`
+   * when the row carries none we could read. Parsed host-side by `@shared/recency`
+   * — shared with WhatsApp so both platforms are read by one tested
+   * implementation — and never fabricated in the adapter.
+   */
+  time: string
 }
 
-/** In-page scrape of the left-column chat list. Shared by search and recents. */
-const SCRAPE_ROWS = (limit: number): string => /* js */ `
+/**
+ * In-page scrape of the left-column chat list. Shared by search and recents.
+ *
+ * Exported so it can be executed against a real DOM in tests — it is a pure
+ * string builder with no Electron dependency, and it decides what every contact
+ * row the user ever sees actually contains.
+ */
+export const SCRAPE_ROWS = (limit: number): string => /* js */ `
   // Telegram renders avatars as same-origin blob: URLs, which nothing outside
   // the page can read — redraw those through a canvas into a data URL. Plain
   // https/data URLs pass straight through for the main process to fetch.
@@ -99,7 +150,42 @@ const SCRAPE_ROWS = (limit: number): string => /* js */ `
       return canvas.toDataURL('image/jpeg', 0.8);
     } catch (e) { return ''; }
   };
-  const items = $$(${JSON.stringify(SEL.listItem)}).slice(0, ${limit});
+  // SEL.listItem is a fallback list, and $$ unions it rather than trying the
+  // entries in turn — so a chat row that matches more than one entry would be
+  // emitted more than once, and the rank counter — which advances once per
+  // emitted row rather than per chat — would divide the effective limit. A row is
+  // an outermost match; drop nested ones. WhatsApp hits this for real, and the
+  // rule is the same on both.
+  const matched = $$(${JSON.stringify(SEL.listItem)});
+  const matchedSet = new Set(matched);
+  const items = matched
+    .filter((el) => {
+      for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+        if (matchedSet.has(parent)) return false;
+      }
+      return true;
+    })
+    .slice(0, ${limit});
+
+  // --- the row's timestamp label -------------------------------------------
+  // The shapes that count as a time are single-sourced with WhatsApp in
+  // in-page-time.ts, so the two platforms cannot drift apart on what a label is.
+  ${IN_PAGE_TIME}
+  const timeOf = (row, nameEl, snippetEl, name) => {
+    const skip = (el) =>
+      (nameEl && (el === nameEl || nameEl.contains(el))) ||
+      (snippetEl && (el === snippetEl || snippetEl.contains(el))) ||
+      !!el.closest('[data-icon], .ChatBadge, .unread-count, .badge');
+    // Both clients mark the timestamp semantically, so that is tried first — with
+    // the shape test as a guard, so a class named "time" holding something else
+    // cannot be mistaken for it. Telegram has no absolute-datetime title to fall
+    // back on the way WhatsApp does, so the leaf scan is the real workhorse here.
+    const direct = pick(['.time', '.message-time', 'time', '.dialog-time'], row);
+    const directText = direct && !skip(direct) ? text(direct) : '';
+    if (spLooksLikeTime(directText)) return directText;
+    return spTimeFromLeaves(row, skip, name);
+  };
+
   const out = [];
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
@@ -118,7 +204,8 @@ const SCRAPE_ROWS = (limit: number): string => /* js */ `
       subtitle,
       avatarUrl: avatarOf(it.querySelector('img')),
       unread: !!it.querySelector(${JSON.stringify(SEL.unread)}),
-      rank: i
+      rank: i,
+      time: timeOf(it, titleEl, snEl, name)
     });
   }
   return out;`
@@ -131,11 +218,11 @@ export class TelegramAdapter extends BasePlatformAdapter {
   /** Telegram ships two web clients; if the configured one won't load, try /k/. */
   protected override async loadInitialUrl(surface: PlatformSurface): Promise<void> {
     try {
-      await surface.loadURL(this.meta.webUrl, 8000)
+      await surface.loadURL(this.meta.webUrl, 20000)
     } catch (err) {
       this.log.warn(`failed to load ${this.meta.webUrl}, falling back to ${FALLBACK_URL}`, err)
       try {
-        await surface.loadURL(FALLBACK_URL, 8000)
+        await surface.loadURL(FALLBACK_URL, 20000)
       } catch (fallbackErr) {
         this.log.error('failed to load the Telegram Web K fallback too', fallbackErr)
         this.emitStatus('disconnected', 'Network timeout: Telegram is unreachable')
@@ -163,6 +250,14 @@ export class TelegramAdapter extends BasePlatformAdapter {
   async search(query: string): Promise<SearchResult[]> {
     const trimmed = query.trim()
     if (!trimmed) return []
+
+    // Never let a popup keystroke get in front of a send: both drive the same
+    // search box on the page's single main thread, and the send is what the user
+    // is waiting on. The search then proceeds even if the send outlasted the
+    // wait — returning `[]` here would be indistinguishable from "no matches"
+    // and would blank the popup's list mid-send.
+    await this.waitForSendIdle(1500)
+
     if (!(await this.isLoggedIn())) return []
 
     if (!(await this.openSearch(trimmed))) {
@@ -183,6 +278,7 @@ export class TelegramAdapter extends BasePlatformAdapter {
     )
 
     await this.resetSearch()
+    const now = Date.now()
     return this.dedupe(rows).map((row) =>
       this.buildResult({
         chatId: row.chatId,
@@ -191,6 +287,10 @@ export class TelegramAdapter extends BasePlatformAdapter {
         subtitle: row.subtitle || undefined,
         avatarUrl: row.avatarUrl || undefined,
         unread: row.unread,
+        // Parsed per row, not through `resolveChatListTimes`: search results are
+        // ordered by relevance, so anchoring an unreadable row to its neighbour
+        // would assert a recency ordering this list does not carry.
+        lastActivityAt: parseChatListTime(row.time, now),
         // Telegram judged relevance itself — including matches our local string
         // metric would score at zero — so keep its order and never re-filter it.
         matchedByPlatform: true,
@@ -207,9 +307,53 @@ export class TelegramAdapter extends BasePlatformAdapter {
       degradeOnError: false,
       label: 'telegram: recents'
     })
-    // Telegram lists most-recent-first; encode that as a synthetic descending
-    // timestamp so cross-platform merging preserves each platform's own order.
-    const now = Date.now()
+    return this.rowsToResults(rows)
+  }
+
+  /**
+   * Every chat in the user's Telegram, by scrolling past what the virtualised
+   * list has mounted.
+   *
+   * Telegram's list is the same shape as WhatsApp's — a window of rows in the DOM
+   * at a time — so `getRecentChats` can only ever see the top of it, however
+   * large the account is.
+   */
+  override async getAllContacts(opts: AllContactsOptions = {}): Promise<SearchResult[]> {
+    const max = Math.min(Math.max(1, opts.max ?? ALL_CONTACTS_MAX), ALL_CONTACTS_MAX)
+    if (!(await this.isLoggedIn())) return []
+
+    // Same rule as WhatsApp's: the walk scrolls the user's own window, so it
+    // yields to a send and gives up entirely if one is already running.
+    await this.waitForSendIdle(1500)
+    if (this.isSending()) return this.getRecentChats(max)
+
+    const rows = await this.walkChatList<RawRow>({
+      step: IN_PAGE_SCROLL_STEP(SCROLL_ROOTS, SEL.listItem, SCRAPE_ROWS(VIEWPORT_ROWS), CHAT_WALK_SETTLE_MS),
+      restore: (top) => IN_PAGE_SCROLL_RESTORE(SCROLL_ROOTS, top),
+      max,
+      timeoutMs: ALL_CONTACTS_TIMEOUT_MS,
+      onProgress: (batch) => opts.onBatch?.(this.rowsToResults(batch)),
+      label: 'telegram: all contacts'
+    })
+    return this.rowsToResults(rows)
+  }
+
+  /**
+   * Chat-list rows → results, with real timestamps read from each row's own
+   * label.
+   *
+   * This used to fabricate `now - i * 60_000`, which put every Telegram row
+   * within minutes of now and so outranked Instagram's real API timestamps in the
+   * merged list no matter how old the conversation actually was.
+   * `resolveChatListTimes` reads a time wherever the row offers one and otherwise
+   * anchors the row to a readable *neighbour*, so an unreadable label preserves
+   * relative order without ever claiming recency.
+   */
+  private rowsToResults(rows: readonly RawRow[]): SearchResult[] {
+    const times = resolveChatListTimes(
+      rows.map((row) => row.time),
+      Date.now()
+    )
     return rows.map((row, i) =>
       this.buildResult({
         chatId: row.chatId,
@@ -219,7 +363,7 @@ export class TelegramAdapter extends BasePlatformAdapter {
         avatarUrl: row.avatarUrl || undefined,
         unread: row.unread,
         matchScore: 1,
-        lastActivityAt: now - i * 60_000
+        lastActivityAt: times[i]
       })
     )
   }
@@ -265,8 +409,10 @@ export class TelegramAdapter extends BasePlatformAdapter {
                text: rBody || rSender
              };
            }
-            // Check for Images
-          const imgEl = el.querySelector('img.media-photo, .album-item-media, img.thumbnail, img[src*="blob:"], img[src*="http"]');
+         }
+
+         // Check for Images
+         const imgEl = el.querySelector('img.media-photo, .album-item-media, img.thumbnail, img[src*="blob:"], img[src*="http"]');
           const isImage = !!imgEl && !isVoice;
           let mediaUrl = undefined;
           if (isImage && imgEl) {
@@ -380,17 +526,21 @@ export class TelegramAdapter extends BasePlatformAdapter {
       { fallback: undefined, degradeOnError: false, label: 'telegram: await results' }
     )
 
-    // Prefer an exact title match; fall back to Telegram's top hit.
+    // Strictly match the target contact in search results
     const rowExpr = `(() => {
+      const clean = (s) => (s || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
       const want = ${this.q(chatId)}.trim().toLowerCase();
+      const wantNorm = clean(want);
       const titleSels = ${JSON.stringify(SEL.itemTitle.split(', '))};
       const rows = [];
       for (const it of $$(${this.q(SEL.listItem)})) {
         const titleEl = pick(titleSels, it);
-        const title = titleEl ? text(titleEl) : '';
-        if (title) rows.push({ el: it, title: title.trim().toLowerCase() });
+        const title = titleEl ? text(titleEl).trim() : '';
+        if (title) rows.push({ el: it, title: title.toLowerCase(), norm: clean(title) });
       }
-      const hit = rows.find((x) => x.title === want) || rows[0];
+      const hit = rows.find(
+        (x) => x.title === want || (wantNorm && x.norm === wantNorm) || x.title.startsWith(want + ' ') || want.startsWith(x.title + ' ')
+      );
       if (!hit) return null;
       // The row's own button is the click target in Web A.
       return hit.el.querySelector('.ListItem-button') || hit.el;
@@ -402,10 +552,12 @@ export class TelegramAdapter extends BasePlatformAdapter {
     })
     if (!clicked) throw new Error(`Telegram: no chat found for "${chatId}"`)
 
-    const opened = await this.run<boolean>(
-      `return !!(await waitFor(() => pick(${this.q(SEL.composer)}), 4000));`,
-      { fallback: false, degradeOnError: false, label: 'telegram: confirm open' }
-    )
+    let opened = false
+    for (let i = 0; i < 30; i++) {
+      opened = await this.chatIsOpen(chatId)
+      if (opened) break
+      await this.settle(100)
+    }
     if (!opened) throw new Error(`Telegram: could not open the chat with "${chatId}"`)
   }
 
@@ -420,6 +572,24 @@ export class TelegramAdapter extends BasePlatformAdapter {
       label: 'telegram'
     })
     if (!ok) throw new Error('Telegram: could not send the image')
+  }
+
+  /**
+   * Send a file the user picked — a photo, a video, a document — through
+   * Telegram's own composer and its "Send" dialog.
+   */
+  async sendMedia(chatId: string, media: OutgoingMedia): Promise<void> {
+    await this.navigateToChat(chatId)
+    const ok = await this.attachMediaAndSend({
+      composer: SEL.composer,
+      media,
+      preview: MEDIA_PREVIEW,
+      // Staging a file opens a dialog whose own send button is the confirmation;
+      // Enter in the composer is not what submits it.
+      sendSelector: SEL.sendButton.join(','),
+      label: 'telegram'
+    })
+    if (!ok) throw new Error(`Telegram: could not send ${media.name}`)
   }
 
   async sendText(chatId: string, text: string): Promise<void> {

@@ -18,7 +18,7 @@
  *    values are never touched, and no session data is exposed to any renderer.
  */
 import { session } from 'electron'
-import { aiSessionPartition } from '@shared/types'
+import { aiSessionPartition, WEB_SESSION_PROVIDER_IDS } from '@shared/types'
 import type { Logger } from '@main/logger'
 import { SurfaceHost, type BrowserSurface } from '@main/views/browser-surface'
 
@@ -160,6 +160,36 @@ export class AiSessionHost {
   async clearSessionData(providerId: string): Promise<void> {
     this.host.destroySurface(providerId)
     await this.host.clearPartition(aiSessionPartition(providerId))
+  }
+
+  /**
+   * Push every provider partition's cookies and storage out to disk.
+   *
+   * Chromium keeps these writes in memory and flushes them on its own schedule, so
+   * a cookie set moments before the process ends can simply not be there next time.
+   * That is a survivable nuisance for a browser you close with a button and a real
+   * one for SyncPaws, which lives in the tray and is routinely killed rather than
+   * closed — and it is worst for exactly the write that matters most, since a
+   * provider rotating its session token just before an exit is the normal way a
+   * long-lived login is refreshed. Flushing on the way out is what turns "sign in
+   * once" into something that holds.
+   *
+   * Best-effort per partition: one provider failing to flush must not stop the
+   * others, and none of it is worth blocking a quit over.
+   */
+  async flushSessions(): Promise<void> {
+    await Promise.all(
+      WEB_SESSION_PROVIDER_IDS.map(async (providerId) => {
+        const partition = aiSessionPartition(providerId)
+        try {
+          const partSession = session.fromPartition(partition)
+          await partSession.cookies.flushStore()
+          await partSession.flushStorageData()
+        } catch (err) {
+          this.log.warn(`[ai-session] could not flush ${partition}: ${String(err)}`)
+        }
+      })
+    )
   }
 
   /**

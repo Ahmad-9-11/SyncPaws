@@ -28,6 +28,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { app } from 'electron'
 import initSqlJs, { type Database as SqlDatabase, type SqlValue } from 'sql.js'
 import type {
+  AiAttachment,
   AiConversation,
   AiConversationDetail,
   AiConversationSummary,
@@ -43,7 +44,32 @@ import { logger } from '@main/logger'
 const log = logger.scoped('conversation-store')
 
 /** The schema version this build writes. */
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
+
+/**
+ * Read back a stored attachment list.
+ *
+ * Tolerant by design: a hand-edited or half-written row must cost the user their
+ * file chips, not their whole conversation history — so anything unparseable
+ * resolves to "no attachments" rather than throwing out of `getMessages`.
+ */
+function parseAttachments(raw: string | null | undefined): AiAttachment[] | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return null
+    const files = parsed.filter(
+      (entry): entry is AiAttachment =>
+        Boolean(entry) &&
+        typeof entry === 'object' &&
+        typeof (entry as AiAttachment).name === 'string' &&
+        typeof (entry as AiAttachment).url === 'string'
+    )
+    return files.length ? files : null
+  } catch {
+    return null
+  }
+}
 
 export interface StoredCredential {
   providerId: string
@@ -89,7 +115,13 @@ export class ConversationStore {
     this.isMemory = isMemory
   }
 
-  /** Async factory: loads (or creates) the database file and brings it to v2. */
+  /**
+   * Async factory: loads (or creates) the database file and migrates it to
+   * {@link SCHEMA_VERSION}.
+   *
+   * Named rather than numbered: the version moves, and a comment that spells it
+   * out is a comment that is wrong the next time it does.
+   */
   static async create(customDbPath?: string): Promise<ConversationStore> {
     const SQL = await getSqlPromise()
 
@@ -202,6 +234,10 @@ export class ConversationStore {
     this.addColumn('ai_conversations', 'active_model_id', 'TEXT')
     this.addColumn('ai_conversations', 'memory_json', 'TEXT')
     this.addColumn('ai_messages', 'handoff_from', 'TEXT')
+
+    // v3: the files a turn offered, as JSON. Stored beside the message rather
+    // than in its own table — they are only ever read back with it.
+    this.addColumn('ai_messages', 'attachments_json', 'TEXT')
 
     this.persist()
     log.info('ConversationStore ready', { dbPath: this.dbPath, schema: SCHEMA_VERSION })
@@ -583,14 +619,17 @@ export class ConversationStore {
     modelId?: string | null
     /** The provider that spoke before this turn, when this turn is a handoff. */
     handoffFrom?: string | null
+    /** Files this turn offered for download, when it offered any. */
+    attachments?: AiAttachment[] | null
   }): AiMessage {
     const id = randomUUID()
     const now = Date.now()
+    const attachments = params.attachments?.length ? params.attachments : null
 
     this.db.run(
       `INSERT INTO ai_messages
-         (id, conversation_id, role, content, provider_id, model_id, created_at, handoff_from)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, conversation_id, role, content, provider_id, model_id, created_at, handoff_from, attachments_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         params.conversationId,
@@ -599,7 +638,8 @@ export class ConversationStore {
         params.providerId ?? null,
         params.modelId ?? null,
         now,
-        params.handoffFrom ?? null
+        params.handoffFrom ?? null,
+        attachments ? JSON.stringify(attachments) : null
       ]
     )
 
@@ -617,13 +657,14 @@ export class ConversationStore {
       providerId: params.providerId ?? null,
       modelId: params.modelId ?? null,
       createdAt: now,
-      handoffFrom: params.handoffFrom ?? null
+      handoffFrom: params.handoffFrom ?? null,
+      attachments: attachments ?? null
     }
   }
 
   getMessages(conversationId: string): AiMessage[] {
     const stmt = this.db.prepare(`
-      SELECT id, conversation_id, role, content, provider_id, model_id, created_at, handoff_from
+      SELECT id, conversation_id, role, content, provider_id, model_id, created_at, handoff_from, attachments_json
       FROM ai_messages
       WHERE conversation_id = ?
       ORDER BY created_at ASC
@@ -641,6 +682,7 @@ export class ConversationStore {
         model_id: string | null
         created_at: number
         handoff_from: string | null
+        attachments_json: string | null
       }
 
       messages.push({
@@ -651,7 +693,8 @@ export class ConversationStore {
         providerId: row.provider_id ?? null,
         modelId: row.model_id ?? null,
         createdAt: row.created_at,
-        handoffFrom: row.handoff_from ?? null
+        handoffFrom: row.handoff_from ?? null,
+        attachments: parseAttachments(row.attachments_json)
       })
     }
     stmt.free()

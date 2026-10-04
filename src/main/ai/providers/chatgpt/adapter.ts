@@ -33,31 +33,6 @@ export class ChatGptProvider extends BaseWebSessionProvider {
   protected override extractConversationId(url: string): string | null {
     return parseChatGptConversationId(url)
   }
-
-  override async listModels(): Promise<import('../types').AiModelOption[]> {
-    return [
-      {
-        modelId: 'auto',
-        displayName: 'ChatGPT (Auto)',
-        approxContextWindow: 128_000
-      },
-      {
-        modelId: 'gpt-4o',
-        displayName: 'GPT-4o',
-        approxContextWindow: 128_000
-      },
-      {
-        modelId: 'o1',
-        displayName: 'o1 (Reasoning)',
-        approxContextWindow: 200_000
-      },
-      {
-        modelId: 'gpt-4o-mini',
-        displayName: 'GPT-4o mini',
-        approxContextWindow: 128_000
-      }
-    ]
-  }
 }
 
 export { CHATGPT_CAPABILITIES, CHATGPT_DEFINITION }

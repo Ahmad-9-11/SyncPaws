@@ -11,7 +11,7 @@ import type { SearchResult } from '@shared/types'
 import { useTheme } from '../shared/useTheme'
 import { usePopupStore } from './store'
 import { useAiStore } from './ai/store'
-import { useSearch, usePopupLifecycle, useAutoResize, useSend, useSendText } from './hooks'
+import { useSearch, usePopupLifecycle, useAutoResize, useSend, useSendText, useSendMedia } from './hooks'
 import { SearchBar } from './SearchBar'
 import { ClipboardBanner } from './ClipboardBanner'
 import { ResultList } from './ResultList'
@@ -51,11 +51,13 @@ export function App(): JSX.Element {
   const highlight = usePopupStore((s) => s.highlight)
   const selected = usePopupStore((s) => s.selected)
   const clipboardImage = usePopupStore((s) => s.clipboardImage)
+  const attachedMedia = usePopupStore((s) => s.attachedMedia)
   const moveHighlight = usePopupStore((s) => s.moveHighlight)
   const toggleSelect = usePopupStore((s) => s.toggleSelect)
 
   const send = useSend()
   const sendText = useSendText()
+  const sendMedia = useSendMedia()
 
   // Dragging support for search header
   const isDraggingRef = useRef(false)
@@ -104,14 +106,16 @@ export function App(): JSX.Element {
     return row ? [row] : []
   }, [selected, highlight, results])
 
-  // The primary action. A typed message wins; with an empty draft but an armed
-  // image, the same gesture sends the image instead.
+  // The primary action. A typed message wins; failing that a staged file, then
+  // an armed clipboard image. That order is deliberate: each step down is the
+  // more transient thing, and the draft is what the user is actively typing.
   const handleSubmit = useCallback(() => {
     if (targets.length === 0) return
     const draft = usePopupStore.getState().draft.trim()
     if (draft) void sendText(targets, draft)
+    else if (attachedMedia) void sendMedia(targets)
     else if (clipboardImage) void send(targets)
-  }, [targets, clipboardImage, send, sendText])
+  }, [targets, clipboardImage, attachedMedia, send, sendText, sendMedia])
 
   const handleOpen = useCallback((result: SearchResult) => {
     void window.syncpaws.openChat({ platformId: result.platformId, chatId: result.chatId })

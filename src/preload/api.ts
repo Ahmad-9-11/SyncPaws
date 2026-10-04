@@ -68,6 +68,7 @@ export function buildApi(): SyncPawsApi {
       deleteMemoryEntry: (conversationId, category, entryId) =>
         invoke(Invoke.AiMemoryDeleteEntry, { conversationId, category, entryId }),
       sendMessage: (req) => invoke(Invoke.AiMessageSend, req),
+      downloadFile: (req) => invoke(Invoke.AiFileDownload, req),
       onMessageStream: (cb) => subscribe(Events.AiMessageStream, cb),
       onMessageDone: (cb) => subscribe(Events.AiMessageDone, cb),
       onMessageError: (cb) => subscribe(Events.AiMessageError, cb),
@@ -78,14 +79,17 @@ export function buildApi(): SyncPawsApi {
     // search & contacts
     search: (query) => invoke(Invoke.Search, { query }),
     recentContacts: (limit) => invoke(Invoke.RecentContacts, { limit }),
+    listContacts: (req) => invoke(Invoke.ListContacts, req),
     getChatMessages: (req) => invoke(Invoke.GetChatMessages, req),
     sendTyping: (req) => invoke(Invoke.SendTyping, req),
     openChat: (req) => invoke(Invoke.OpenChat, req),
-    sendClipboard: (targets) => invoke(Invoke.SendClipboard, { targets }),
+    sendClipboard: (targets, image) => invoke(Invoke.SendClipboard, { targets, image: image ?? undefined }),
     sendText: (targets, text) => invoke(Invoke.SendText, { targets, text }),
     sendVoiceNote: (targets, dataUrl, duration) => invoke(Invoke.SendVoiceNote, { targets, dataUrl, duration }),
     playVoiceNote: (req) => invoke(Invoke.PlayVoiceNote, req),
     getClipboardImage: () => invoke(Invoke.GetClipboardImage, undefined),
+    pickMedia: () => invoke(Invoke.PickMedia, undefined),
+    sendMedia: (targets, media) => invoke(Invoke.SendMedia, { targets, media }),
 
     // platform lifecycle
     getPlatformMeta: () => invoke(Invoke.PlatformMeta, undefined),
@@ -122,6 +126,8 @@ export function buildApi(): SyncPawsApi {
     onPlatformStatus: (cb) => subscribe(Events.PlatformStatus, cb),
     onConfigChanged: (cb) => subscribe(Events.ConfigChanged, cb),
     onPopupShown: (cb) => subscribe(Events.PopupShown, cb),
+    onSearchResultsLive: (cb) => subscribe(Events.SearchResultsLive, cb),
+    onContactsChanged: (cb) => subscribe(Events.ContactsChanged, cb),
     onThemeChanged: (cb) => subscribe(Events.ThemeChanged, cb)
   }
 }

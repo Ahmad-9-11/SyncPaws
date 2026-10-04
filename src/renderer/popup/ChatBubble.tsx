@@ -26,7 +26,11 @@ interface ChatBubbleProps {
   onReact?: (msg: ChatMessage, emoji: string) => void
   onScrollToMessage?: (msgId: string) => void
   onOpenMedia?: (msg: ChatMessage) => void
-  onPlayVoiceNote?: (msg: ChatMessage) => void
+  /**
+   * Ask the platform to play this note in its own view. Returning `false` means
+   * it could not be played, which the player surfaces instead of animating over.
+   */
+  onPlayVoiceNote?: (msg: ChatMessage) => void | boolean | Promise<void | boolean>
 }
 
 export const ChatBubble = memo(function ChatBubble({

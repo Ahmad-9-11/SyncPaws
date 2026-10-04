@@ -78,6 +78,15 @@ export const CHATGPT_DEFINITION: ProviderDefinition = {
     ],
     generating: ['button[data-testid="stop-button"]', 'div.result-streaming', 'button[aria-label="Stop streaming"]'],
     stopButton: ['button[data-testid="stop-button"]', 'button[aria-label="Stop streaming"]'],
+    // ChatGPT attaches its copy / thumbs row to a turn only once that turn has
+    // finished, which makes it the one honest "this answer is whole" signal the
+    // page offers. Used as an accelerator, not a gate: if ChatGPT renames these,
+    // a reply settles on the longer patience window instead of being truncated.
+    turnComplete: [
+      'button[data-testid="copy-turn-action-button"]',
+      'button[data-testid="good-response-turn-action-button"]',
+      'button[data-testid="bad-response-turn-action-button"]'
+    ],
     // Narrow on purpose: a false positive here would block sending for no
     // reason, which is worse than reporting the limit one turn later.
     rateLimited: ['[data-testid="rate-limit-notice"]', 'div[class*="rate-limit"]']

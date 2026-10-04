@@ -16,7 +16,9 @@ import type {
   AppConfig,
   ChatMessage,
   ClipboardImage,
+  ContactPage,
   MascotCursorSample,
+  OutgoingMedia,
   PlatformId,
   PlatformMeta,
   PlatformRuntimeStatus,
@@ -34,7 +36,11 @@ import type {
 } from './types'
 import type {
   ClipboardArmedEvent,
+  ContactsChangedEvent,
   GetChatMessagesRequest,
+  ListContactsRequest,
+  PickMediaResponse,
+  SearchResultsLiveEvent,
   SendTypingRequest,
   OpenChatRequest,
   PlayVoiceNoteRequest,
@@ -43,6 +49,8 @@ import type {
   AiSendMessageRequest,
   AiConnectProviderRequest,
   AiConnectProviderResponse,
+  AiFileDownloadRequest,
+  AiFileDownloadResponse,
   AiConversationDetail,
   AiMessageStreamEvent,
   AiMessageDoneEvent,
@@ -71,6 +79,13 @@ export interface AiApi {
   clearAllMemory(): Promise<void>
   deleteMemoryEntry(conversationId: string, category: MemoryCategory, entryId: string): Promise<void>
   sendMessage(req: AiSendMessageRequest): Promise<{ ok: boolean; requestId: string }>
+  /**
+   * Save a file an AI reply offered, from the attachment handle it carried.
+   *
+   * Resolves with where it landed, or with a reason it did not — never with a
+   * bare success, so the UI always has something true to tell the user.
+   */
+  downloadFile(req: AiFileDownloadRequest): Promise<AiFileDownloadResponse>
 
   onMessageStream(cb: (event: AiMessageStreamEvent) => void): Unsubscribe
   onMessageDone(cb: (event: AiMessageDoneEvent) => void): Unsubscribe
@@ -94,14 +109,24 @@ export interface SyncPawsApi {
   search(query: string): Promise<SearchResult[]>
   /** The most-recent, cross-platform-merged contacts for the idle popup view. */
   recentContacts(limit: number): Promise<SearchResult[]>
+  /**
+   * One page of the full cross-platform contact index — every chat the user has
+   * on every connected platform, merged into people and ordered most-recent
+   * first. This is what backs the scrollable contact list.
+   *
+   * Resolves with whatever the index holds *now* and keeps building in the
+   * background, so a cold start shows a partial list immediately and fills in via
+   * {@link onContactsChanged} rather than blocking on a full walk.
+   */
+  listContacts(req: ListContactsRequest): Promise<ContactPage>
   /** Fetch recent messages from a conversation thread for the Mini-Chat view. */
   getChatMessages(req: GetChatMessagesRequest): Promise<ChatMessage[]>
   /** Dispatch typing indicator to the platform composer. */
   sendTyping(req: SendTypingRequest): Promise<void>
   /** Reveal a specific chat in its platform view (used before/instead of send). */
   openChat(req: OpenChatRequest): Promise<void>
-  /** Fan out the current clipboard image to every chosen target, in order. */
-  sendClipboard(targets: SendTarget[]): Promise<SendResult[]>
+  /** Fan out the staged clipboard image to every chosen target, in order. */
+  sendClipboard(targets: SendTarget[], image?: ClipboardImage | null): Promise<SendResult[]>
   /** Fan out a typed message to every chosen target, in the background. */
   sendText(targets: SendTarget[], text: string): Promise<SendResult[]>
   /** Fan out a recorded voice note (data URL) to every chosen target. */
@@ -110,6 +135,16 @@ export interface SyncPawsApi {
   playVoiceNote(req: PlayVoiceNoteRequest): Promise<boolean>
   /** The image currently on the OS clipboard (for the popup thumbnail), or null. */
   getClipboardImage(): Promise<ClipboardImage | null>
+  /**
+   * Open the OS file chooser and read what the user picked — image, video or any
+   * other file — ready to attach to a message.
+   *
+   * Main reads the bytes; the renderer only ever receives a data URL and a safe
+   * basename, so there is no way to name a path from here.
+   */
+  pickMedia(): Promise<PickMediaResponse>
+  /** Fan out one picked file to every chosen target, in the background. */
+  sendMedia(targets: SendTarget[], media: OutgoingMedia): Promise<SendResult[]>
 
   // --- platform lifecycle --------------------------------------------------
   /** Static metadata (name, colour, maturity) for every known platform. */
@@ -161,6 +196,18 @@ export interface SyncPawsApi {
   onConfigChanged(cb: (config: AppConfig) => void): Unsubscribe
   /** The popup was shown; payload notes whether an image is already armed. */
   onPopupShown(cb: (event: { hasClipboardImage: boolean }) => void): Unsubscribe
+  /**
+   * Platform results that arrived after an instant cached answer was already
+   * rendered. Compare `event.query` against the live query before applying —
+   * the user may have typed on.
+   */
+  onSearchResultsLive(cb: (event: SearchResultsLiveEvent) => void): Unsubscribe
+  /**
+   * The contact index changed — a platform finished its walk, or activity moved
+   * someone up it. Re-read the pages currently loaded; `total` grows during a
+   * cold start and stops changing once `complete` is true.
+   */
+  onContactsChanged(cb: (event: ContactsChangedEvent) => void): Unsubscribe
   /** The resolved OS/explicit theme changed. */
   onThemeChanged(cb: (theme: ResolvedTheme) => void): Unsubscribe
 }

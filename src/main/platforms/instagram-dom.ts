@@ -75,9 +75,34 @@ function msFromMicros(value: unknown): number | undefined {
  * has, with the handles and timestamps the rendered inbox never exposes.
  * Group threads keep their title; one-to-one threads are named after the person.
  */
-export function parseInboxPayload(payload: unknown, limit: number): IgContactRow[] {
-  const threads = obj(obj(payload).inbox).threads
-  if (!Array.isArray(threads)) return []
+/**
+ * One page of the inbox: the rows, plus how to ask for the next older page.
+ *
+ * The inbox is the one place in this app where "load more" is a real API call
+ * rather than a scroll, so it is paged by cursor instead of walked. `cursor` is
+ * empty on the last page — which is the signal to stop, and is deliberately
+ * driven by `has_older` rather than by the cursor's presence: Instagram leaves a
+ * stale cursor on the final page, and following it re-fetches the same threads
+ * until something else stops the loop.
+ */
+export interface InboxPage {
+  rows: IgContactRow[]
+  /** Cursor for the next older page, or '' when there is nothing older. */
+  cursor: string
+}
+
+/**
+ * Rows from one page of `/api/v1/direct_v2/inbox/`.
+ *
+ * Same shape as {@link parseInboxPayload} — which is this without the cursor —
+ * kept as one implementation so the two cannot disagree about what a thread row
+ * is. `limit` bounds the page, not the inbox: the caller passes what it still
+ * has room for.
+ */
+export function parseInboxPage(payload: unknown, limit: number): InboxPage {
+  const inbox = obj(obj(payload).inbox)
+  const threads = inbox.threads
+  if (!Array.isArray(threads)) return { rows: [], cursor: '' }
   const max = Math.max(1, limit)
   const rows: IgContactRow[] = []
 
@@ -119,7 +144,12 @@ export function parseInboxPayload(payload: unknown, limit: number): IgContactRow
     })
   }
 
-  return rows
+  return { rows, cursor: inbox.has_older === true ? str(inbox.oldest_cursor) : '' }
+}
+
+/** Rows from `/api/v1/direct_v2/inbox/` — the first page, without the cursor. */
+export function parseInboxPayload(payload: unknown, limit: number): IgContactRow[] {
+  return parseInboxPage(payload, limit).rows
 }
 
 /**
@@ -197,6 +227,7 @@ export function parseThreadMessagesPayload(
     let msgType: import('@shared/types').MessageKind = 'text'
     let mediaUrl: string | undefined = undefined
     let audioDuration: string | undefined = undefined
+    let audioWaveform: number[] | undefined = undefined
 
     if (itemType === 'media' || itemType === 'raven_media') {
       msgType = 'image'
@@ -214,11 +245,38 @@ export function parseThreadMessagesPayload(
     } else if (itemType === 'voice_media') {
       msgType = 'voice'
       const voiceObj = obj(item.voice_media)
-      const durationMs = typeof voiceObj.duration === 'number' ? voiceObj.duration : 18000
+      // The clip itself lives under `voice_media.media.audio`. Reading it is what
+      // makes an Instagram voice note *playable* in the popup: without it the
+      // bubble could only ever be a waveform with nothing behind it. It is the
+      // same kind of signed CDN URL the image branch above already hands over, and
+      // it plays the same way — a plain media URL the renderer loads directly.
+      const mediaObj = obj(voiceObj.media)
+      const audioObj = obj(mediaObj.audio)
+      const audioSrc = str(audioObj.audio_src) || str(audioObj.url) || str(mediaObj.audio_src)
+      if (audioSrc) mediaUrl = audioSrc
+
+      // Duration sits under `media.audio` in current payloads, but has been seen
+      // directly on `voice_media`; either is worth trusting over the fallback.
+      const durationMs =
+        (typeof voiceObj.duration === 'number' ? voiceObj.duration : undefined) ??
+        (typeof audioObj.duration === 'number' ? audioObj.duration : undefined) ??
+        18000
       const secs = Math.max(1, Math.round(durationMs / 1000))
       const m = Math.floor(secs / 60)
       const s = secs % 60
       audioDuration = `${m}:${s < 10 ? '0' : ''}${s}`
+
+      // Instagram ships the real recording's amplitude, so the bubble can show the
+      // note's actual shape. Normalised by its own peak rather than scaled by a
+      // constant: the raw values' range is not documented, and dividing by the
+      // peak gives the 0..1 the renderer expects whatever units they arrive in.
+      const rawWave = Array.isArray(audioObj.waveform_data)
+        ? (audioObj.waveform_data as unknown[]).map(Number).filter((n) => Number.isFinite(n) && n >= 0)
+        : []
+      const peak = rawWave.length > 0 ? Math.max(...rawWave) : 0
+      if (peak > 0) {
+        audioWaveform = rawWave.map((n) => Math.min(1, Math.max(0.08, n / peak)))
+      }
       if (!body) body = '🎤 [Voice message]'
     } else if (itemType === 'animated_media') {
       msgType = 'sticker'
@@ -269,6 +327,7 @@ export function parseThreadMessagesPayload(
       senderName: isOut ? 'You' : undefined,
       replyTo,
       audioDuration,
+      audioWaveform,
       mediaUrl,
       reactions: reactions.length > 0 ? reactions : undefined,
       status: msgStatus

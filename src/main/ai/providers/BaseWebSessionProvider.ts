@@ -37,6 +37,7 @@ import { renderContextPackage } from '@main/ai/ContextBuilder'
 import {
   clickStopScript,
   countRepliesScript,
+  downloadFileScript,
   focusComposerScript,
   isPageFailure,
   probeComposerScript,
@@ -53,6 +54,8 @@ import type {
   AIProvider,
   ProviderConnectOptions,
   ProviderDefinition,
+  ProviderFile,
+  ProviderFileResult,
   ProviderSendRequest,
   ProviderSendResult,
   ProviderSessionStatus,
@@ -69,10 +72,39 @@ const TIMING = {
   replyTotalMs: 300_000,
   /** Poll interval while reading a growing reply. */
   pollMs: 350,
-  /** How long the text must stop changing (with no generating hint) to finish. */
-  stableMs: 1_400,
+  /**
+   * How long the text must stop changing to call a turn finished, when the
+   * provider's own page has confirmed it (`turnComplete`).
+   *
+   * Short, because it is not a guess: the provider has stopped streaming and
+   * rendered the answer's action row, so all this waits for is the last paint.
+   */
+  stableMs: 700,
+  /**
+   * The same window when the page has offered no such confirmation.
+   *
+   * Long, and deliberately much longer than {@link stableMs}, because here the
+   * quiet really is a guess. Models pause mid-answer — to think, to plan a tool
+   * call, to wait on a slow token — and the visible symptom of guessing wrong is
+   * a reply that stops half-written. Being slow to declare "done" costs the user
+   * a few seconds; being wrong costs them the answer, and they have no way to
+   * tell it was cut off rather than finished. The two are not worth the same, so
+   * they do not get the same patience.
+   */
+  stableMsUnconfirmed: 4_000,
   /** Interval between login checks while the sign-in window is open. */
   loginPollMs: 1_500,
+  /**
+   * How long to keep probing before believing a page that has said nothing.
+   *
+   * Long, because the alternative is being wrong in the expensive direction. The
+   * markers this waits for are mounted by the provider's own front-end after its
+   * bundle has parsed and its session check has come back, and on a cold start
+   * behind a fresh TLS handshake and Cloudflare that is routinely several
+   * seconds. Giving up early does not produce a faster answer, it produces a
+   * false one.
+   */
+  storedSessionProbeMs: 10_000,
   /** Default patience for an interactive sign-in. */
   interactiveLoginMs: 5 * 60_000
 }
@@ -151,8 +183,12 @@ export abstract class BaseWebSessionProvider implements AIProvider {
       }
 
       if (stored) {
-        // Poll up to 4s for SPA session check
-        const deadline = Date.now() + 4000
+        // Wait for the app to finish booting before concluding anything. The page
+        // being loaded is not the same as the app being hydrated, and the login
+        // markers live in a header that React mounts well after `load` fires, so a
+        // probe that has not seen a marker yet is not a probe that saw a
+        // signed-out page.
+        const deadline = Date.now() + TIMING.storedSessionProbeMs
         while (Date.now() < deadline) {
           login = await this.probeLogin(surface)
           if (login === 'in') return this.settleStatus('connected')
@@ -161,7 +197,14 @@ export abstract class BaseWebSessionProvider implements AIProvider {
           }
           await sleep(500)
         }
-        return this.settleStatus('expired', `${this.displayName} is not signed in.`)
+        // Still inconclusive with the window spent. There are cookies in this
+        // provider's partition and its page never said otherwise, so the session
+        // stands and the next request judges it for real. Reporting 'expired'
+        // here — which is what this used to do after four seconds — is a claim
+        // nothing verified, and it is paid for by a user re-entering a password
+        // they did not need to.
+        this.log.info(`[ai:${this.id}] login probe inconclusive; keeping the stored session`)
+        return this.settleStatus('connected')
       }
 
       // Non-interactive check:
@@ -203,16 +246,38 @@ export abstract class BaseWebSessionProvider implements AIProvider {
   async getSessionStatus(): Promise<ProviderSessionStatus> {
     const stored = await this.host.hasStoredSession(this.id)
     const surface = this.host.peekSurface(this.id)
+
+    // No view is up. That is the state of every provider at launch and of any
+    // provider the user is not currently talking to, and it says nothing about the
+    // session: cookies live in Chromium's partition whether or not a window is
+    // holding them, so "no view" is not evidence of "signed out".
+    //
+    // This used to answer 'disconnected', and that is precisely what made a
+    // signed-in ChatGPT ask to be signed in again on every single start. Both
+    // surfaces that show connection state — the settings card and the model
+    // picker — read this method, so both announced "Not Connected" before anything
+    // had looked at a page. A stored session is the best evidence available here,
+    // and everything that actually *uses* the session re-verifies first (`connect`,
+    // and `assertUsable` before every turn), so a cookie that has genuinely gone
+    // stale still surfaces as an honest "session expired" at the moment it matters.
     if (!surface || surface.isDestroyed()) {
-      return this.settleStatus(stored && this.lastState === 'connected' ? 'connected' : 'disconnected')
+      return this.settleStatus(stored ? 'connected' : 'disconnected')
     }
+
     try {
       const login = await this.probeLogin(surface)
       if (login === 'in') return this.settleStatus('connected')
       if (login === 'out') {
         return this.settleStatus(stored ? 'expired' : 'disconnected')
       }
-      return this.settleStatus(stored && this.lastState === 'connected' ? 'connected' : 'disconnected')
+      // Inconclusive: the page is hydrating, or it is on a detour this adapter does
+      // not recognise. Neither is a signed-out session. Whatever we last actually
+      // established stands, and with no history to stand on the stored session
+      // does — the same tri-state rule every platform adapter follows.
+      if (this.lastState === 'connected' || this.lastState === 'expired') {
+        return this.settleStatus(this.lastState)
+      }
+      return this.settleStatus(stored ? 'connected' : 'disconnected')
     } catch (err) {
       const error = toProviderError(err, this.id)
       return this.settleStatus(stored ? 'expired' : 'error', error.userMessage)
@@ -250,13 +315,31 @@ export abstract class BaseWebSessionProvider implements AIProvider {
     await this.navigate(surface, template.replace('{id}', encodeURIComponent(externalConversationId)))
   }
 
-  /** Models, when the provider exposes a picker. Overridden by adapters. */
+  /**
+   * The only model choice a web session actually has: whatever the site is set to.
+   *
+   * SyncPaws drives these providers by typing into their own pages, so the model
+   * in force is the one the user selected on the provider's site — and the only
+   * place to change it is there. Capabilities already say
+   * `supportsModelSelection: false`; this now agrees with them.
+   *
+   * It did not always. Each adapter used to override this with a list of specific
+   * model names ("Gemini 2.0 Flash", "GPT-4o", "Claude 3.7 Sonnet") that no code
+   * could select and no page had confirmed, so the picker advertised a model the
+   * answer was not necessarily coming from. A label the user cannot act on and
+   * cannot verify is worse than no label, and it reads as the app having changed
+   * the model behind their back — which is exactly how it was reported.
+   *
+   * The context window is the provider's own advertised figure from
+   * `capabilities`, so it remains useful for budgeting without claiming to name
+   * a model.
+   */
   async listModels(): Promise<AiModelOption[]> {
     return [
       {
         modelId: 'current',
-        displayName: `${this.displayName} Session`,
-        approxContextWindow: 128_000
+        displayName: 'Provider default',
+        approxContextWindow: this.capabilities.approxContextWindow
       }
     ]
   }
@@ -267,15 +350,46 @@ export abstract class BaseWebSessionProvider implements AIProvider {
     let content = ''
     let modelId: string | null = req.modelId ?? null
     let externalConversationId: string | null = req.externalConversationId ?? null
+    let files: ProviderFile[] | undefined
 
     for await (const event of this.streamResponse(req)) {
       if (event.type === 'delta') content += event.text
       else if (event.type === 'done') content = event.content
       else if (event.type === 'model') modelId = event.modelId
       else if (event.type === 'conversation') externalConversationId = event.externalConversationId
+      else if (event.type === 'files') files = event.files
     }
 
-    return { content, modelId, externalConversationId }
+    return { content, modelId, externalConversationId, files }
+  }
+
+  /**
+   * Resolve a file this provider offered, from the handle a reply carried.
+   *
+   * Deliberately not part of the turn lock: fetching a file does not touch the
+   * composer, and holding the lock would make a download wait behind an
+   * in-flight answer for no reason.
+   *
+   * Returns the bytes when the provider's page could reach them, or reports that
+   * the provider's own download control was pressed — in which case the file
+   * arrives through Electron's download machinery instead. Says `gone` when the
+   * attachment is no longer in the page, which is the honest answer for a
+   * `blob:` URL from a thread that has since been reloaded.
+   */
+  async downloadFile(handle: string): Promise<ProviderFileResult> {
+    const surface = this.host.peekSurface(this.id)
+    if (!surface || surface.isDestroyed()) return { ok: false, reason: 'gone' }
+    try {
+      const result = await this.evalPage<ProviderFileResult>(
+        surface,
+        downloadFileScript(this.definition.selectors.assistantMessage, handle),
+        'download-file'
+      )
+      return result ?? { ok: false, reason: 'gone' }
+    } catch (err) {
+      this.log.warn(`[ai:${this.id}] file download failed: ${String(err)}`)
+      return { ok: false, reason: 'failed' }
+    }
   }
 
   /**
@@ -294,8 +408,7 @@ export abstract class BaseWebSessionProvider implements AIProvider {
   }
 
   /** Drive one full turn, yielding events as the provider produces them. */
-  private async *driveTurn(req: ProviderSendRequest): AsyncGenerator<ProviderStreamEvent> {
-    try {
+  private async *driveTurn(req: ProviderSendRequest): AsyncGenerator<ProviderStreamEvent> {    try {
       const surface = this.host.ensureSurface(this.id)
       await this.prepareThread(surface, req)
       await this.assertUsable(surface)
@@ -657,9 +770,26 @@ export abstract class BaseWebSessionProvider implements AIProvider {
   /**
    * Poll the growing assistant turn, yielding deltas, until it settles.
    *
-   * "Settled" means: the provider's generating affordance is gone *and* the text
-   * has stopped changing for {@link TIMING.stableMs}. Both conditions matter —
-   * the indicator can vanish a moment before the last chunk paints.
+   * "Settled" means the provider's generating affordance is gone *and* the text
+   * has stopped changing — for {@link TIMING.stableMs} when the page has
+   * positively confirmed the answer is whole, and for the much longer
+   * {@link TIMING.stableMsUnconfirmed} when it has not.
+   *
+   * Two rules here exist specifically to stop a reply being cut off, and both are
+   * about what this loop refuses to believe:
+   *
+   *  - **`seen` never shrinks.** A read shorter than what has already accumulated
+   *    is the DOM mid-repaint, not the model retracting its answer, and these
+   *    front-ends repaint constantly while streaming — React swaps the turn's
+   *    subtree, markdown gets re-rendered as blocks complete. The old code
+   *    assigned any differing read straight into `seen`, so a single poll that
+   *    caught a partial repaint replaced a full answer with a fragment and then
+   *    handed that fragment to the user as the reply.
+   *  - **The turn is read once more before returning.** The settle rule asks
+   *    "has nothing changed for N ms", and the poll that answers it is always N ms
+   *    old by construction — a chunk that painted just after it is invisible.
+   *    {@link confirmReply} closes that window and can only ever lengthen the
+   *    answer, never shorten it.
    */
   private async *readReply(
     surface: AiSurface,
@@ -670,6 +800,10 @@ export abstract class BaseWebSessionProvider implements AIProvider {
     let seen = ''
     let lastChangeAt = Date.now()
     let appeared = false
+    /** Sticky: once the provider's page has confirmed a whole answer, it is whole. */
+    let confirmed = false
+    /** Signature of the last file list emitted, so each one is announced once. */
+    let seenFiles = ''
 
     while (Date.now() - startedAt < TIMING.replyTotalMs) {
       if (signal?.aborted) {
@@ -683,26 +817,45 @@ export abstract class BaseWebSessionProvider implements AIProvider {
           this.definition.selectors.assistantMessage,
           this.definition.selectors.generating,
           this.definition.selectors.stopButton,
-          baseline
+          baseline,
+          this.definition.selectors.turnComplete
         ),
         'read-reply'
       )
 
+      if (Array.isArray(snapshot.files) && snapshot.files.length > 0) {
+        const signature = JSON.stringify(snapshot.files)
+        if (signature !== seenFiles) {
+          seenFiles = signature
+          yield { type: 'files', files: snapshot.files }
+        }
+      }
+
       if (snapshot.count > baseline && snapshot.text !== null) {
         appeared = true
-        if (snapshot.text.length > seen.length && snapshot.text.startsWith(seen)) {
+        if (snapshot.complete === true) confirmed = true
+
+        const grown = snapshot.text.length > seen.length
+        if (grown && snapshot.text.startsWith(seen)) {
           yield { type: 'delta', text: snapshot.text.slice(seen.length) }
           seen = snapshot.text
           lastChangeAt = Date.now()
-        } else if (snapshot.text !== seen) {
-          // The provider re-rendered the turn (markdown finalisation, edits).
-          // Restate the whole thing rather than emit a bogus diff.
+        } else if (grown) {
+          // Longer, but not an extension of what we had: the provider re-rendered
+          // the turn from a different base (an edit, or a markdown pass that
+          // restructured it). Restate the whole thing rather than emit a bogus diff.
           seen = snapshot.text
           lastChangeAt = Date.now()
         }
+        // A shorter or equal read falls through and changes nothing: see the
+        // class comment above. Adopting it is what truncated answers.
 
-        if (!snapshot.generating && Date.now() - lastChangeAt >= TIMING.stableMs && seen.length > 0) {
-          return seen
+        if (!snapshot.generating) {
+          const quietFor = Date.now() - lastChangeAt
+          const settledFor = confirmed ? TIMING.stableMs : TIMING.stableMsUnconfirmed
+          if (quietFor >= settledFor && seen.length > 0) {
+            return await this.confirmReply(surface, baseline, seen)
+          }
         }
       } else if (!appeared && Date.now() - startedAt > TIMING.replyStartMs) {
         // Nothing arrived at all: find out why rather than time out silently.
@@ -719,6 +872,43 @@ export abstract class BaseWebSessionProvider implements AIProvider {
     throw new ProviderError('PROVIDER_UNAVAILABLE', this.id, {
       userMessage: `${this.displayName} stopped responding partway through. Your conversation is safe — try again or continue with another AI.`
     })
+  }
+
+  /**
+   * One last read after a turn has looked settled, adopting the longer text.
+   *
+   * Only ever lengthens: a shorter read here means the page is mid-repaint, which
+   * is exactly the case the accumulated text is already the better answer for.
+   * Failure is contained because this is the last step of a turn that has already
+   * succeeded — the cost of an unreadable page at this instant should be nothing,
+   * not an error the user has to deal with.
+   */
+  private async confirmReply(
+    surface: AiSurface,
+    baseline: number,
+    seen: string
+  ): Promise<string> {
+    if (surface.isDestroyed()) return seen
+    try {
+      const snapshot = await this.evalPage<ReplySnapshot>(
+        surface,
+        readReplyScript(
+          this.definition.selectors.assistantMessage,
+          this.definition.selectors.generating,
+          this.definition.selectors.stopButton,
+          baseline,
+          this.definition.selectors.turnComplete
+        ),
+        'confirm-reply'
+      )
+      if (snapshot.count > baseline && typeof snapshot.text === 'string' && snapshot.text.length > seen.length) {
+        this.log.debug(`[ai:${this.id}] recovered ${snapshot.text.length - seen.length} chars after settling`)
+        return snapshot.text
+      }
+    } catch (err) {
+      this.log.debug(`[ai:${this.id}] could not confirm the reply: ${String(err)}`)
+    }
+    return seen
   }
 
   /** Ask the provider to stop, using its own stop control. */

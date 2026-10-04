@@ -25,6 +25,7 @@ export function registerIpcHandlers(controller: AppController): void {
   // Search & contacts
   handle(Invoke.Search, (req) => controller.search(req.query))
   handle(Invoke.RecentContacts, (req) => controller.recentContacts(req.limit))
+  handle(Invoke.ListContacts, (req) => controller.listContacts(req))
   handle(Invoke.GetChatMessages, (req) => controller.getChatMessages(req))
   handle(Invoke.SendTyping, (req) => controller.sendTyping(req))
   handle(Invoke.OpenChat, (req) => controller.openChat(req))
@@ -33,6 +34,8 @@ export function registerIpcHandlers(controller: AppController): void {
   handle(Invoke.SendVoiceNote, (req) => controller.sendVoiceNote(req))
   handle(Invoke.PlayVoiceNote, (req) => controller.playVoiceNote(req))
   handle(Invoke.GetClipboardImage, () => controller.getClipboardImage())
+  handle(Invoke.PickMedia, () => controller.pickMedia())
+  handle(Invoke.SendMedia, (req) => controller.sendMedia(req))
 
   // Platform lifecycle
   handle(Invoke.PlatformMeta, () => controller.platformMeta())
@@ -64,6 +67,9 @@ export function registerIpcHandlers(controller: AppController): void {
   handle(Invoke.MascotMove, (req) => controller.mascotMove(req.dx, req.dy))
   handle(Invoke.MascotSavePosition, () => controller.mascotSavePosition())
 
-  // AI Workspace & Providers
-  controller.initAiIpc()
+  // The AI Workspace channels are deliberately NOT registered here. They close
+  // over the conversation store, the credential vault and the provider registry
+  // by value, and none of those exists yet — this runs before `start()` has even
+  // finished. `AppController.initAiSubsystem()` registers them the moment it can
+  // actually serve them.
 }

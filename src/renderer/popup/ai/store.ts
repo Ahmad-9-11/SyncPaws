@@ -5,6 +5,7 @@
  * active model selection, and token streaming buffers.
  */
 import { create } from 'zustand'
+import { isWebSessionProviderId } from '@shared/types'
 import type {
   AiConversationSummary,
   AiMessage,
@@ -80,12 +81,23 @@ export const useAiStore = create<AiWorkspaceState>((set, get) => ({
   setProviders: (providers) => {
     set({ providers })
 
-    // If currently selected provider is not connected, fallback to first connected provider if available
+    // If the selected provider is not connected, fall back to the first connected
+    // *web session* — deliberately not the first connected provider of any kind.
+    //
+    // An API provider counts as connected as soon as a key is stored, so the old
+    // unqualified `find` meant that whenever no browser session happened to be
+    // live, SyncPaws silently moved the user onto a keyed API, answered them from
+    // a model they never chose, and relabelled itself to match — the exact
+    // complaint of the model changing on its own. It also spends their credits.
+    // Picking a paid transport is a decision the user makes in the picker, never
+    // one made on their behalf because a cookie had gone stale.
     const { selectedProviderId } = get()
     const currentProvider = providers.find((p) => p.providerId === selectedProviderId)
 
     if (!currentProvider?.connected) {
-      const firstConnected = providers.find((p) => p.connected)
+      const firstConnected = providers.find(
+        (p) => p.connected && isWebSessionProviderId(p.providerId)
+      )
       if (firstConnected) {
         set({
           selectedProviderId: firstConnected.providerId,

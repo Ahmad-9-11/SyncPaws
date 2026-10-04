@@ -15,6 +15,7 @@ import type { WebContents } from 'electron'
 import type {
   ChatMessage,
   ClipboardImage,
+  OutgoingMedia,
   PlatformConnectionState,
   PlatformId,
   PlatformMeta,
@@ -22,6 +23,7 @@ import type {
   SearchResult
 } from '@shared/types'
 import type { Logger } from '@main/logger'
+import type { ScrollStep } from './in-page-scroll'
 
 /** The keys adapters need to synthesise. Implemented in `views/view-host.ts`. */
 export type SurfaceKey = 'Enter' | 'Escape' | 'Backspace' | 'ArrowDown' | 'ArrowUp' | 'Tab'
@@ -50,6 +52,15 @@ export interface PlatformSurface {
   pressKey(key: SurfaceKey): Promise<void>
   /** Click at viewport coordinates, driving the browser's own pointer pipeline. */
   clickAt(x: number, y: number): Promise<void>
+  /**
+   * Press and hold / release the left button at viewport coordinates.
+   *
+   * Optional because only the push-to-talk voice-note path needs a *held* button:
+   * every other flow wants a click, and a test double that never records a voice
+   * note should not have to model one.
+   */
+  mouseDownAt?(x: number, y: number): Promise<void>
+  mouseUpAt?(x: number, y: number): Promise<void>
   /** True when background input is available (the debugger could be attached). */
   canInput(): boolean
   /** Paste the OS clipboard into the focused element — needs a visible window. */
@@ -75,6 +86,71 @@ export interface AdapterContext {
   onStatusChange(state: PlatformConnectionState, message?: string): void
 }
 
+/**
+ * How many chats an all-contacts walk will gather before it stops.
+ *
+ * A ceiling rather than a target: it exists so a virtualised list that never
+ * reaches its end — or an inbox API that keeps handing out a cursor — cannot
+ * spin forever inside a background task. Comfortably above any real contact
+ * list, so reaching it means the platform is misbehaving, not that the user has
+ * a lot of friends.
+ */
+export const ALL_CONTACTS_MAX = 1500
+
+/**
+ * How long one all-contacts walk may take before it stops with what it has.
+ *
+ * Generous, because it is a background read over a list the client is rendering
+ * a window at a time, and a partial list is still useful — but finite, because a
+ * page that never settles must not leave a task running forever.
+ */
+export const ALL_CONTACTS_TIMEOUT_MS = 20_000
+
+/**
+ * Consecutive steps of a walk that found nothing new before it gives up.
+ *
+ * The walk's real end signal is the list reporting it can scroll no further;
+ * this only exists for a list that reports movement while recycling the same
+ * rows, which would otherwise spin out the whole time budget.
+ */
+export const CHAT_WALK_IDLE_STEPS = 3
+
+/**
+ * How long a step waits for the client to render the next window of rows after
+ * being scrolled. Long enough for the virtualiser to react on a busy page, short
+ * enough that a wasted wait costs little.
+ */
+export const CHAT_WALK_SETTLE_MS = 160
+
+/**
+ * Read a `m:ss` duration into seconds, or 0 when it cannot be read.
+ *
+ * Only ever used as a floor for how long a push-to-talk button is held: the
+ * decoded clip is the authoritative length, but a recorder that reported a longer
+ * one is not worth arguing with.
+ */
+function parseDurationSeconds(value?: string): number {
+  if (!value) return 0
+  const parts = value.split(':').map((part) => Number.parseInt(part, 10))
+  if (parts.length !== 2 || parts.some((part) => Number.isNaN(part))) return 0
+  return parts[0] * 60 + parts[1]
+}
+
+/** Budget for one adapter's all-contacts walk. */
+export interface AllContactsOptions {
+  /** Stop after this many rows. Defaults to {@link ALL_CONTACTS_MAX}. */
+  max?: number
+  /** Hard wall-clock budget for the whole walk, so a wedged page can't hang it. */
+  timeoutMs?: number
+  /**
+   * Called with newly-found rows as the walk proceeds, so the UI can show them
+   * while the rest are still being gathered. Optional: the return value is
+   * always the complete set, so a caller that ignores batches loses nothing but
+   * the head start.
+   */
+  onBatch?(rows: SearchResult[]): void
+}
+
 /** The public contract the rest of the app depends on. */
 export interface PlatformAdapter {
   readonly meta: PlatformMeta
@@ -85,6 +161,20 @@ export interface PlatformAdapter {
   isLoggedIn(): Promise<boolean>
   search(query: string): Promise<SearchResult[]>
   getRecentChats(limit: number): Promise<SearchResult[]>
+  /**
+   * Every chat this platform will admit to having, for the scrollable
+   * all-contacts view and for instant local search.
+   *
+   * Distinct from `getRecentChats`, which is bounded by what fits on screen: a
+   * virtualised chat list only keeps ~60 rows in the DOM, so its "recents" are
+   * the top of an arbitrarily long list and nothing can page past it. An
+   * implementation here walks the whole thing.
+   *
+   * Optional on the interface only so a hand-written adapter stays easy to add;
+   * every adapter built on {@link BasePlatformAdapter} inherits a working
+   * (shallower) implementation.
+   */
+  getAllContacts?(opts?: AllContactsOptions): Promise<SearchResult[]>
   /** Fetch recent messages from a conversation thread for the Mini-Chat view. */
   getChatMessages(chatId: string, limit?: number): Promise<ChatMessage[]>
   /** Dispatch typing status to the conversation. */
@@ -101,6 +191,14 @@ export interface PlatformAdapter {
   sendText(chatId: string, text: string): Promise<void>
   /** Send a recorded voice note as a real audio file / media message. */
   sendVoiceNote?(chatId: string, audioDataUrl: string, duration?: string): Promise<void>
+  /**
+   * Attach a file the user picked — a photo, a video, a document — and send it.
+   *
+   * Optional only so an adapter that genuinely cannot do it (a platform whose
+   * composer takes text alone) can say so by omission; the controller turns that
+   * into a per-target error rather than a silent success.
+   */
+  sendMedia?(chatId: string, media: OutgoingMedia): Promise<void>
   /** Trigger native playback of an incoming voice note on the platform view. */
   playVoiceNote?(chatId: string, messageId?: string, text?: string): Promise<boolean>
   dispose(): void
@@ -135,6 +233,28 @@ const IN_PAGE_PRELUDE = /* js */ `
       await sleep(25);
     }
     return null;
+  };
+  /**
+   * Poll an arbitrary predicate in-page until it returns something truthy.
+   *
+   * This exists so a caller can wait for the *page's own state* to settle without
+   * paying a host round trip per attempt. A host-side loop of
+   * \`await run(probe); await settle(100)\` costs two round trips and 100ms of dead
+   * time per iteration and caps the poll rate at the round-trip latency; doing it
+   * here costs one round trip total and polls at frame granularity. Any predicate
+   * that throws is treated as "not ready yet", so a transient DOM state during a
+   * repaint can't abort the wait.
+   */
+  const waitUntil = async (fn, timeout = 5000, interval = 40) => {
+    const start = Date.now();
+    for (;;) {
+      try {
+        const value = fn();
+        if (value) return value;
+      } catch (e) {}
+      if (Date.now() - start >= timeout) return null;
+      await sleep(interval);
+    }
   };
   // Read a field's current content, whichever kind of field it is.
   const readField = (el) => (!el ? '' : (el.isContentEditable ? el.textContent : el.value) || '');
@@ -206,63 +326,72 @@ const IN_PAGE_PRELUDE = /* js */ `
     }
     return true;
   };
-  /**
-   * Hand a file (image, audio, document) to the page via clipboard paste,
-   * scoped file input assignment, and drag & drop.
-   */
-  const attachFile = async (el, dataUrl, filename) => {
-    if (!dataUrl) return false;
-    let file;
+  /** Build a real File from a data URL, inside the page. */
+  const fileFromDataUrl = async (dataUrl, filename, fallbackType) => {
+    if (!dataUrl) return null;
     try {
       const res = await fetch(dataUrl);
       const blob = await res.blob();
-      file = new File([blob], filename || 'file', { type: blob.type || 'image/jpeg' });
+      return new File([blob], filename || 'file', { type: blob.type || fallbackType });
     } catch (e) {
       const comma = dataUrl.indexOf(',');
       const meta = dataUrl.slice(0, comma);
-      const mime = (meta.match(/data:([^;]+)/) || [])[1] || 'image/jpeg';
+      const mime = (meta.match(/data:([^;]+)/) || [])[1] || fallbackType;
       const binary = atob(dataUrl.slice(comma + 1));
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      file = new File([bytes], filename || 'file', { type: mime });
+      return new File([bytes], filename || 'file', { type: mime });
     }
-    const dt = new DataTransfer();
-    dt.items.add(file);
-
-    // 1. Direct synthetic paste on composer (standard for WhatsApp, Instagram, Telegram, Discord)
-    if (el) {
-      try {
-        el.focus({ preventScroll: true });
-        el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-      } catch (e) {}
-    }
-
-    // 2. Scoped file input check within active message/composer region (avoids triggering global sidebar inputs)
-    const composerRegion = el?.closest('form, div[role="main"], div[role="region"], footer') || document.querySelector('div[role="main"]');
-    if (composerRegion) {
-      const fileInputs = Array.from(composerRegion.querySelectorAll('input[type="file"]'));
-      for (const inp of fileInputs) {
-        try {
-          inp.files = dt.files;
-          inp.dispatchEvent(new Event('change', { bubbles: true }));
-        } catch (e) {}
-      }
-    }
-
-    // 3. Drag & drop on the active message container
-    const dropTarget = el?.closest('div[role="main"], div[role="region"], #main') || document.querySelector('#main');
-    if (dropTarget) {
-      try {
-        dropTarget.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
-        dropTarget.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
-        dropTarget.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
-      } catch (e) {}
-    }
-
-    return true;
   };
-  const pasteFile = (el, dataUrl, filename) => attachFile(el, dataUrl, filename);
-  const pasteImage = (el, dataUrl, filename) => attachFile(el, dataUrl, filename || 'screenshot.jpg');
+  /** The container a drag from Explorer would land on. */
+  const dropTargetFor = (el) =>
+    (el && el.closest ? el.closest('div[role="main"], div[role="region"], #main, form') : null) ||
+    document.querySelector('#main') ||
+    document.querySelector('div[role="main"]') ||
+    document.body;
+  /**
+   * Hand a file to a composer the way a real Ctrl+V does.
+   *
+   * This is the ONLY attach path, deliberately. It used to be one of three run
+   * back to back for every send: this paste, then a change event on every
+   * input[type=file] found anywhere in the composer region, then a drag & drop.
+   * Firing all three for one user action meant the page received the same file
+   * up to three times and processed it three times — and the file-input sweep
+   * was worse than slow. A hidden file input is how a page opens a file picker,
+   * and these apps keep several of them: WhatsApp Web has both an attach-menu
+   * input and a sticker-upload input inside that region, so an image handed to
+   * whichever came first could come back as a sticker instead of a photo. One
+   * mechanism that matches what the user actually did cannot pick the wrong one.
+   */
+  const pasteFile = (el, file) => {
+    if (!el || !file) return false;
+    try {
+      el.focus({ preventScroll: true });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      return true;
+    } catch (e) { return false; }
+  };
+  /**
+   * Drop a file on a container the way a real drag from Explorer does.
+   *
+   * The fallback rather than the default: it exists for files the composer will
+   * not take by paste (video has no clipboard form) and for pages whose paste
+   * handler ignores synthetic events. Safe in a way the file-input sweep was not
+   * — a drop lands on the conversation, which only ever means "attach this".
+   */
+  const dropFile = (target, file) => {
+    if (!target || !file) return false;
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      target.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      target.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      target.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+      return true;
+    } catch (e) { return false; }
+  };
 `
 
 export interface BuildResultInput {
@@ -437,6 +566,109 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
    */
   async getChatMessages(_chatId: string, _limit = 20): Promise<ChatMessage[]> {
     return []
+  }
+
+  /**
+   * Every chat this platform will admit to having.
+   *
+   * The default is a plain read of the recent list, which is all any platform
+   * did before this existed — correct, but shallow in a way that is invisible
+   * from here: a virtualised chat list keeps only the rows currently on screen
+   * in the DOM, so its "recents" are the top of the list and `max` cannot page
+   * past them. Adapters that can walk the whole thing (by scrolling that list,
+   * or by paging an inbox API) override this. Ones that can't return what they
+   * honestly have rather than pretending.
+   */
+  async getAllContacts(opts: AllContactsOptions = {}): Promise<SearchResult[]> {
+    const max = Math.max(1, opts.max ?? ALL_CONTACTS_MAX)
+    const rows = await this.getRecentChats(max)
+    // Batched for consistency with the overriding implementations: a caller that
+    // streams batches must not behave differently just because this platform
+    // happened to be the shallow one.
+    if (rows.length && opts.onBatch) opts.onBatch(rows)
+    return rows
+  }
+
+  /**
+   * Drive a scroll-walk over a virtualised chat list, gathering rows until the
+   * list runs out.
+   *
+   * The loop lives here rather than inside either adapter because everything
+   * interesting about it is host-side and shared: dedupe across steps, deciding
+   * when the list has genuinely ended, the wall-clock budget, and — the one that
+   * matters most — being willing to stop dead the moment a send starts.
+   */
+  protected async walkChatList<T extends { chatId: string }>(opts: {
+    /** One step of the walk; `IN_PAGE_SCROLL_STEP` builds it. */
+    step: string
+    /** Undo the scrolling, given the offset the first step started from. */
+    restore: (top: number) => string
+    max: number
+    timeoutMs: number
+    /**
+     * Called with every row found so far whenever new ones arrive, so the UI can
+     * fill in while the walk is still running — the user sees their first hundred
+     * contacts immediately instead of waiting out the whole list.
+     */
+    onProgress?(rows: readonly T[]): void
+    label: string
+  }): Promise<T[]> {
+    const found = new Map<string, T>()
+    let idleSteps = 0
+    let startTop: number | null = null
+    let scrolled = false
+    const deadline = Date.now() + opts.timeoutMs
+
+    try {
+      for (;;) {
+        if (this.isSending()) break
+        const step = await this.run<ScrollStep | null>(opts.step, {
+          fallback: null,
+          // A walk that fails is not a broken platform: the list may simply be
+          // short, or still restoring. Never reports degraded.
+          degradeOnError: false,
+          timeoutMs: 6000,
+          label: opts.label
+        })
+        if (!step || !Array.isArray(step.rows)) break
+        if (startTop === null) startTop = step.top
+        scrolled = scrolled || step.scrolled
+
+        let added = 0
+        for (const row of step.rows as T[]) {
+          const id = row && typeof row.chatId === 'string' ? row.chatId.trim() : ''
+          if (!id || found.has(id)) continue
+          found.set(id, row)
+          added++
+        }
+        if (added > 0) {
+          idleSteps = 0
+          opts.onProgress?.([...found.values()])
+        } else {
+          idleSteps++
+        }
+
+        // `atEnd` is the real answer; the idle counter is the backstop for a list
+        // that reports movement but keeps recycling the same rows, which would
+        // otherwise spin until the budget ran out.
+        if (step.atEnd || idleSteps >= CHAT_WALK_IDLE_STEPS) break
+        if (found.size >= opts.max) break
+        if (Date.now() > deadline) break
+      }
+    } finally {
+      // Always put the list back — the user's own chat window is the thing being
+      // scrolled, and a walk that leaves it at the bottom of their history is a
+      // visible bug, not a tidy-up detail.
+      if (scrolled && startTop !== null) {
+        await this.run<void>(opts.restore(startTop), {
+          fallback: undefined,
+          degradeOnError: false,
+          label: `${opts.label} (restore scroll)`
+        })
+      }
+    }
+
+    return [...found.values()].slice(0, opts.max)
   }
 
   /**
@@ -751,14 +983,17 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
   protected async submitComposer(
     sendSelector?: string,
     /**
-     * Text-send only: the composer's selectors. Lets an emptied composer be read
-     * as "Enter already sent it", so the button fallback is skipped rather than
-     * firing a second dispatch. Omitted for image/audio sends, where the composer
-     * is empty either way and so emptiness proves nothing.
+     * Text-send only: the composer's selectors. Naming them does two things —
+     * an emptied composer is read as "Enter already sent it", so the button
+     * fallback is skipped rather than firing a second dispatch, and it makes this
+     * method *answerable*: a send is proven by the composer coming back empty.
+     * Omitted for image/audio sends, where the composer is empty either way and
+     * so emptiness proves nothing.
      */
     sentWhenEmpty?: readonly string[]
   ): Promise<boolean> {
     const sendSels = sendSelector ? this.q(sendSelector.split(',')) : null
+    const composerSels = sentWhenEmpty ? this.q(sentWhenEmpty) : null
 
     // 1. One round trip both decides whether a send button is usable and measures
     //    it. This used to be a visibility probe, then a second lookup inside
@@ -778,7 +1013,10 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     if (spot) {
       try {
         await this.surface?.clickAt(spot.x, spot.y)
-        return true
+        // Without a composer to read there is nothing to check the click against,
+        // so this stays the old best-effort answer. With one, the click is only a
+        // success if the composer actually emptied.
+        return composerSels ? await this.awaitComposerCleared(composerSels) : true
       } catch (err) {
         this.log.debug(`${this.meta.id}: CDP click unavailable, using Enter`, err)
       }
@@ -787,13 +1025,41 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     // 2. Direct Enter submit (instantaneous across WhatsApp, Instagram, Telegram, Discord)
     await this.pressKey('Enter')
 
-    // 3. Fallback: only chase a send button when Enter left the message unsent.
-    //    The wait lives inside this script instead of a separate settle() trip.
+    if (!composerSels) {
+      // 3. Fallback: only chase a send button when Enter left the message unsent.
+      //    The wait lives inside this script instead of a separate settle() trip.
+      if (sendSels) {
+        await this.run<void>(
+          `await sleep(60);
+           let b = pick(${sendSels});
+           if (!b) {
+             const btns = Array.from(document.querySelectorAll('div[role="button"], button'));
+             b = btns.find(el => {
+               const t = (el.textContent || '').trim().toLowerCase();
+               return t === 'send' || t === 'enviar' || t === 'envoyer' || t === 'invia';
+             }) || null;
+           }
+           if (b && visible(b)) { (b.closest('button,[role="button"]') || b).click(); }`,
+          { fallback: undefined, degradeOnError: false, label: `${this.meta.id}: send fallback` }
+        )
+      }
+      return true
+    }
+
+    // Enter is the fast path but not a reliable one in a window that was never
+    // shown: the key goes to whatever holds focus, and after a fresh navigation
+    // that is not always the composer. So Enter is *checked* rather than trusted.
+    if (await this.awaitComposerCleared(composerSels)) return true
+
+    // 4. Enter did not take. Chase the button once — a measured click lands
+    //    regardless of focus — then report what actually happened instead of
+    //    assuming. This is the branch the first message of a conversation used to
+    //    fall into and silently vanish from: nothing was sent, and the caller was
+    //    told 'sent text message' anyway.
+    this.log.debug(`${this.meta.id}: Enter left the composer filled, clicking send`)
     if (sendSels) {
       await this.run<void>(
-        `await sleep(60);
-         ${sentWhenEmpty ? `const c = pick(${this.q(sentWhenEmpty)}); if (c && readField(c).trim().length === 0) return;` : ''}
-         let b = pick(${sendSels});
+        `let b = pick(${sendSels});
          if (!b) {
            const btns = Array.from(document.querySelectorAll('div[role="button"], button'));
            b = btns.find(el => {
@@ -805,7 +1071,28 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
         { fallback: undefined, degradeOnError: false, label: `${this.meta.id}: send fallback` }
       )
     }
-    return true
+    return await this.awaitComposerCleared(composerSels)
+  }
+
+  /**
+   * Whether the composer has come back empty, i.e. the message left it.
+   *
+   * The composer is the only honest witness a text send has: a page can accept a
+   * click or an Enter and still keep the message, and the send button's own
+   * presence says nothing about whether it was pressed. Polled in-page so the
+   * wait costs one round trip rather than one per tick.
+   */
+  private async awaitComposerCleared(composerSels: string): Promise<boolean> {
+    return await this.run<boolean>(
+      `const el = await waitFor(() => pick(${composerSels}), 1200);
+       if (!el) return true;
+       for (let i = 0; i < 40; i++) {
+         if (readField(el).trim().length === 0) return true;
+         await sleep(25);
+       }
+       return false;`,
+      { fallback: false, degradeOnError: false, label: `${this.meta.id}: confirm send` }
+    )
   }
 
   // --- shared send flows ----------------------------------------------------
@@ -818,41 +1105,58 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
    * an OS-level paste silently does nothing in a window that was never shown.
    * If no image data is available we still try the OS clipboard.
    */
+  /**
+   * The reference "send an image" flow, shared by every full adapter: paste the
+   * bytes onto the composer the way a real Ctrl+V does, then submit.
+   *
+   * `preview` is how a platform says which markup appears once it has taken the
+   * attachment. Given it, the pause before submitting becomes a poll that
+   * returns the moment the image actually renders; the poll is capped at the
+   * same budget the fixed sleep used, so a selector that has gone stale costs
+   * exactly what the old code cost and nothing more.
+   */
   protected async pasteImageAndSend(opts: {
     composer: readonly string[] // composer selectors, tried in order
     image?: ClipboardImage
     sendSelector?: string // click this to send; if absent, press Enter
+    /** Selectors that appear only once the attachment is showing. */
+    preview?: readonly string[]
     settleMs?: number
     label?: string
   }): Promise<boolean> {
     const surface = this.surface
     if (!surface) return false
     const label = opts.label ?? this.meta.id
-
     const dataUrl = opts.image?.dataUrl
-    const injected = await this.run<boolean>(
-      `const c = await waitFor(() => pick(${this.q(opts.composer)}), 6000);
-       if (!c) return false;
-       focusField(c);
-       ${dataUrl ? `return await pasteImage(c, ${this.q(dataUrl)}, 'screenshot.jpg');` : 'return false;'}`,
-      { fallback: false, label: `${label}: attach image` }
-    )
-    if (!injected) {
-      // No image data, or the page rejected the synthetic paste — try the OS one
-      // (works when the platform window happens to be revealed).
-      const focused = await this.run<boolean>(
-        `const c = pick(${this.q(opts.composer)}); return focusField(c);`,
-        { fallback: false, degradeOnError: false, label: `${label}: focus composer` }
-      )
-      if (!focused) {
-        this.reportDegraded('Could not find the message box to send into')
-        return false
-      }
-      surface.pasteClipboard()
-    }
 
-    // Give the platform time to render its upload/preview UI.
-    await this.settle(opts.settleMs ?? 1000)
+    // An OS-level paste is a no-op in a window that was never shown, so with no
+    // bytes to hand over there is nothing honest this can do.
+    if (!dataUrl) return false
+
+    const settleMs = opts.settleMs ?? 600
+    const hasPreview = Boolean(opts.preview && opts.preview.length > 0)
+
+    // Locating the composer, building the File, pasting it and waiting for the
+    // result all share one round trip.
+    const pasted = await this.run<boolean>(
+      `const file = await fileFromDataUrl(${this.q(dataUrl)}, 'screenshot.jpg', 'image/jpeg');
+       const c = await waitFor(() => pick(${this.q(opts.composer)}), 6000);
+       if (!c || !file) return false;
+       focusField(c);
+       if (!pasteFile(c, file)) return false;
+       ${
+         hasPreview
+           ? `await waitUntil(() => pick(${this.q(opts.preview ?? [])}), ${settleMs}, 50);`
+           : `await sleep(${settleMs});`
+       }
+       return true;`,
+      { fallback: false, degradeOnError: false, label: `${label}: attach image` }
+    )
+
+    if (!pasted) {
+      this.reportDegraded('Could not find the message box to send into')
+      return false
+    }
 
     if (!(await this.submitComposer(opts.sendSelector))) {
       this.reportDegraded('Image attached but it could not be sent')
@@ -860,6 +1164,401 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     }
     this.log.info('sent clipboard image')
     return true
+  }
+
+  /**
+   * Attach a file the user picked — a photo, a video, a document — and send it.
+   *
+   * The two mechanisms are chosen by what the file *is*, not by which happens to
+   * work, because they are not interchangeable:
+   *
+   *  - **Images go in as a paste.** That is what a real Ctrl+V does, and it is the
+   *    one mechanism that cannot end up in a platform's sticker picker: a hidden
+   *    `input[type=file]` is how a page opens a *file chooser*, and these apps keep
+   *    several of them, so an image handed to whichever came first can come back as
+   *    a sticker rather than a photo.
+   *  - **Video and documents are dropped.** Neither has a clipboard form, so a
+   *    paste would carry nothing; a drop on the conversation is the gesture a real
+   *    drag from Explorer makes, and it only ever means "attach this".
+   *
+   * A paste that produced no attachment falls through to a drop, but only when
+   * the caller supplied `preview` selectors — i.e. only when "nothing was
+   * attached" was actually checked. Without them a failed-looking paste is not
+   * *known* to have failed, and a blind retry on a file that did land attaches it
+   * twice: a duplicate the user cannot undo from here, which is worse than a
+   * plain failure. With them, a selector that has gone stale is the residual
+   * risk — accepted, because the alternative is leaving an unsent attachment
+   * sitting in the platform's own composer, where the next message typed into
+   * that chat would carry it.
+   */
+  protected async attachMediaAndSend(opts: {
+    composer: readonly string[]
+    media: OutgoingMedia
+    /**
+     * Markup that appears only once the platform has taken the attachment — its
+     * preview, editor or confirmation dialog. Given this, the attach step is
+     * verified rather than assumed, and a file that was not taken is reported as
+     * a failure instead of a message that never existed.
+     */
+    preview?: readonly string[]
+    sendSelector?: string
+    /**
+     * How long to give the platform to show its preview before giving up on it.
+     * A poll when `preview` was supplied, a plain pause when it wasn't, and
+     * defaulted accordingly — see the note in the body.
+     */
+    settleMs?: number
+    label?: string
+  }): Promise<boolean> {
+    const surface = this.surface
+    if (!surface) return false
+    const label = opts.label ?? this.meta.id
+    const { media } = opts
+    if (!media?.dataUrl) return false
+
+    const canVerify = Boolean(opts.preview && opts.preview.length > 0)
+    // With `preview` this is a poll, and it exits the moment the platform shows
+    // its attachment — so it can afford to be generous. Without one it is a real
+    // sleep, and every millisecond of it is dead time, so it stays short.
+    const settleMs = opts.settleMs ?? (canVerify ? 3000 : 1500)
+    const composer = this.q(opts.composer)
+
+    // One round trip per attempt: build the File, find the composer, hand the file
+    // over, and — when we can — wait for the platform's own proof that it took it.
+    const attempt = async (mode: 'paste' | 'drop'): Promise<boolean> =>
+      this.run<boolean>(
+        `const file = await fileFromDataUrl(${this.q(media.dataUrl)}, ${this.q(media.name)}, ${this.q(media.mime)});
+         const c = await waitFor(() => pick(${composer}), 6000);
+         if (!c || !file) return false;
+         focusField(c);
+         ${
+           mode === 'paste'
+             ? `if (!pasteFile(c, file)) return false;`
+             : `if (!dropFile(dropTargetFor(c), file)) return false;`
+         }
+         ${
+           canVerify
+             ? `return !!(await waitUntil(() => pick(${this.q(opts.preview ?? [])}), ${settleMs}, 50));`
+             : `await sleep(${settleMs}); return true;`
+         }`,
+        { fallback: false, degradeOnError: false, label: `${label}: attach ${media.kind} (${mode})` }
+      )
+
+    let attached = media.kind === 'image' ? await attempt('paste') : false
+    if (!attached) attached = await attempt('drop')
+
+    if (!attached) {
+      this.reportDegraded(`Could not attach ${media.name}`)
+      return false
+    }
+
+    if (!(await this.submitComposer(opts.sendSelector))) {
+      this.reportDegraded('The file was attached but it could not be sent')
+      return false
+    }
+    this.log.info(`sent ${media.kind} attachment`)
+    return true
+  }
+
+  // --- voice notes: standing in for the microphone --------------------------
+  //
+  // A headless view has no microphone, and a voice note is recorded from one. So
+  // the three methods below play that part: the page asks for the mic, we hand
+  // back an audio stream we control, we play the clip into it, then we hand the
+  // page its real `getUserMedia` back.
+  //
+  // They live here, shared, because the per-adapter copies had the same two
+  // defects and a fix in one never reached the other:
+  //
+  //  1. The `getUserMedia` patch was installed once and never removed, and the
+  //     stream it returned was never cleared. From the second voice note on,
+  //     anything in the page asking for the microphone — the platform's own
+  //     recorder included — got a stream nobody was feeding, and recorded
+  //     silence.
+  //  2. The mic button was pressed with a bare click, which is a press and a
+  //     release in the same tick. A push-to-talk control records between down
+  //     and up, so that produced a note with no audio in it — one that would not
+  //     play back and was gone from the chat on the next visit.
+
+  /**
+   * Install the virtual microphone and decode `audioDataUrl` ready to play.
+   *
+   * Resolves with the clip's true length in seconds, or `null` if the page cannot
+   * be made to record at all — no Web Audio, a suspended audio context, an
+   * undecodable clip. Callers must treat `null` as "do not touch the mic button":
+   * opening a recording session that never receives audio is precisely how an
+   * unplayable voice note gets sent, and it used to be reported as success.
+   */
+  protected async armVirtualMic(audioDataUrl: string, label: string): Promise<number | null> {
+    const armed = await this.run<{ ok: boolean; duration: number; reason: string }>(
+      `const dataUrl = ${this.q(audioDataUrl)};
+       if (!dataUrl || dataUrl.indexOf(',') === -1) return { ok: false, duration: 0, reason: 'no audio data' };
+       const Ctor = window.AudioContext || window.webkitAudioContext;
+       if (!Ctor) return { ok: false, duration: 0, reason: 'no Web Audio' };
+       try {
+         // One context, one destination stream, made on first use and never torn
+         // down. The page is free to cache the stream it was first handed, and a
+         // stream whose tracks had been stopped delivers silence to every
+         // recording after the first — so it outlives every individual send.
+         let ctx = window.__sp_micCtx;
+         if (!ctx) { ctx = new Ctor(); window.__sp_micCtx = ctx; }
+         if (ctx.state === 'suspended') await ctx.resume();
+         if (ctx.state !== 'running') {
+           return { ok: false, duration: 0, reason: 'audio context is ' + ctx.state };
+         }
+
+         let dest = window.__sp_micDest;
+         if (!dest || !window.__sp_micStream || !window.__sp_micStream.getAudioTracks().length) {
+           dest = ctx.createMediaStreamDestination();
+           window.__sp_micDest = dest;
+           window.__sp_micStream = dest.stream;
+         }
+
+         const md = navigator.mediaDevices;
+         if (!md) return { ok: false, duration: 0, reason: 'no mediaDevices' };
+         if (!window.__sp_micOrig) window.__sp_micOrig = md.getUserMedia.bind(md);
+         // Re-installed per send rather than once for the page, so the patch can
+         // never outlive the feature that needs it.
+         md.getUserMedia = function (constraints) {
+           if (constraints && constraints.audio && window.__sp_micStream) {
+             return Promise.resolve(window.__sp_micStream);
+           }
+           return window.__sp_micOrig(constraints);
+         };
+
+         const comma = dataUrl.indexOf(',');
+         const binary = atob(dataUrl.slice(comma + 1));
+         const bytes = new Uint8Array(binary.length);
+         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+         const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+         if (!buffer || !buffer.duration) return { ok: false, duration: 0, reason: 'clip decoded to nothing' };
+         window.__sp_micBuffer = buffer;
+         return { ok: true, duration: buffer.duration, reason: '' };
+       } catch (err) {
+         return { ok: false, duration: 0, reason: String(err && err.message ? err.message : err) };
+       }`,
+      { fallback: { ok: false, duration: 0, reason: 'page unavailable' }, degradeOnError: false, label: `${label}: arm mic` }
+    )
+
+    if (!armed.ok) {
+      this.log.warn(`${label}: virtual microphone unavailable (${armed.reason})`)
+      return null
+    }
+    return armed.duration
+  }
+
+  /**
+   * Play the armed clip into the virtual microphone.
+   *
+   * Returns false when there is nothing armed or the context will not run, which
+   * the caller must also read as "do not send".
+   */
+  protected async playIntoVirtualMic(label: string): Promise<boolean> {
+    return await this.run<boolean>(
+      `try {
+         const ctx = window.__sp_micCtx;
+         if (!ctx || !window.__sp_micBuffer || !window.__sp_micDest) return false;
+         if (ctx.state === 'suspended') await ctx.resume();
+         if (ctx.state !== 'running') return false;
+         if (window.__sp_micSource) { try { window.__sp_micSource.stop(); } catch (e) {} }
+         const source = ctx.createBufferSource();
+         source.buffer = window.__sp_micBuffer;
+         source.connect(window.__sp_micDest);
+         window.__sp_micSource = source;
+         source.start(0);
+         return true;
+       } catch (e) {
+         return false;
+       }`,
+      { fallback: false, degradeOnError: false, label: `${label}: feed mic` }
+    )
+  }
+
+  /**
+   * Stop feeding the microphone and give the page its real `getUserMedia` back.
+   *
+   * The stream itself is deliberately left alive — see {@link armVirtualMic}.
+   */
+  protected async disarmVirtualMic(): Promise<void> {
+    await this.run<boolean>(
+      `try {
+         if (window.__sp_micSource) { try { window.__sp_micSource.stop(); } catch (e) {} window.__sp_micSource = null; }
+         window.__sp_micBuffer = null;
+         const md = navigator.mediaDevices;
+         if (md && window.__sp_micOrig && md.getUserMedia !== window.__sp_micOrig) {
+           md.getUserMedia = window.__sp_micOrig;
+         }
+         return true;
+       } catch (e) {
+         return false;
+       }`,
+      { fallback: false, degradeOnError: false, label: 'disarm mic' }
+    )
+  }
+
+  /**
+   * Decode a recorded clip and report what is actually in it: how long it runs,
+   * and how loud its loudest sample is.
+   *
+   * The peak is the point. A voice note whose bytes turn out to be silence is
+   * indistinguishable, downstream, from one that is fine — it has a duration, it
+   * has a size, it decodes, it uploads, and both WhatsApp's recorder and the file
+   * route will accept it. The user only finds out when they play it back and hear
+   * nothing, which is exactly the report this exists to stop. Measuring the peak
+   * before anything is sent turns that into a refusal with a reason.
+   *
+   * Returns `null` when the clip cannot be decoded at all, which callers must also
+   * read as "do not send this".
+   */
+  protected async probeAudioClip(
+    audioDataUrl: string,
+    label: string
+  ): Promise<{ durationSec: number; peak: number } | null> {
+    const res = await this.run<{ ok: boolean; duration: number; peak: number }>(
+      `const dataUrl = ${this.q(audioDataUrl)};
+       if (!dataUrl || dataUrl.indexOf(',') === -1) return { ok: false, duration: 0, peak: 0 };
+       const Ctor = window.AudioContext || window.webkitAudioContext;
+       if (!Ctor) return { ok: false, duration: 0, peak: 0 };
+       try {
+         let ctx = window.__sp_probeCtx;
+         if (!ctx || ctx.state === 'closed') {
+           ctx = new Ctor();
+           window.__sp_probeCtx = ctx;
+         }
+         if (ctx.state === 'suspended') await ctx.resume();
+         const comma = dataUrl.indexOf(',');
+         const binary = atob(dataUrl.slice(comma + 1));
+         const bytes = new Uint8Array(binary.length);
+         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+         const buffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+         if (!buffer || !buffer.duration) return { ok: false, duration: 0, peak: 0 };
+         // Every channel, because a clip can be silent on one and audible on the
+         // other, and mono/duplex mix-ups are a real way this goes wrong.
+         let peak = 0;
+         for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+           const data = buffer.getChannelData(ch);
+           for (let i = 0; i < data.length; i++) {
+             const v = data[i] < 0 ? -data[i] : data[i];
+             if (v > peak) peak = v;
+           }
+         }
+         return { ok: true, duration: buffer.duration, peak: peak };
+       } catch (e) {
+         return { ok: false, duration: 0, peak: 0 };
+       }`,
+      { fallback: { ok: false, duration: 0, peak: 0 }, degradeOnError: false, label: `${label}: probe audio` }
+    )
+    if (!res.ok) {
+      this.log.warn(`${label}: the recording could not be decoded`)
+      return null
+    }
+    return { durationSec: res.duration, peak: res.peak }
+  }
+
+  /**
+   * Record and send a voice note through the platform's own push-to-talk button.
+   *
+   * The sequence is the one a person performs: press the mic, let the clip play,
+   * release, then send what was captured. Holding the button for the clip's real
+   * duration — measured from the decoded buffer, not from what the caller claimed
+   * — is the whole point; see the note above.
+   *
+   * Returns false at any point where the platform would otherwise be told to send
+   * something it does not have, so callers can fall back to attaching the audio as
+   * a file. It never reports success for a recording that did not happen.
+   */
+  protected async sendVoiceNoteViaPushToTalk(opts: {
+    /** Element expression yielding the mic / voice-clip button. */
+    micExpr: string
+    /** Element expression yielding the control that transmits the recording. */
+    sendExpr: string
+    audioDataUrl: string
+    /** `m:ss` claimed by the recorder, used only as a floor for the hold. */
+    durationStr?: string
+    label: string
+  }): Promise<boolean> {
+    const surface = this.surface
+    if (!surface?.mouseDownAt || !surface?.mouseUpAt) return false
+
+    const decodedSec = await this.armVirtualMic(opts.audioDataUrl, opts.label)
+    if (decodedSec === null) return false
+
+    // Measured once, up front: the hold must land on the control the release
+    // lifts off, and re-measuring in between would let a re-render move the
+    // button out from under the release.
+    const spot = await this.run<{ x: number; y: number } | null>(
+      `const el = await waitFor(() => (${opts.micExpr}), 4000);
+       if (!el) return null;
+       el.scrollIntoView({ block: 'center', inline: 'nearest' });
+       await sleep(30);
+       return centerOf(el);`,
+      { fallback: null, degradeOnError: false, label: `${opts.label}: find mic` }
+    )
+    if (!spot) {
+      this.log.warn(`${opts.label}: mic button not found`)
+      await this.disarmVirtualMic()
+      return false
+    }
+
+    let held = false
+    try {
+      await surface.mouseDownAt(spot.x, spot.y)
+      held = true
+
+      if (!(await this.playIntoVirtualMic(opts.label))) {
+        this.log.warn(`${opts.label}: could not feed the virtual microphone`)
+        return false
+      }
+
+      // Hold for the clip's true length, plus a beat for the encoder to flush —
+      // releasing exactly on the last sample truncates the tail of the note.
+      // `durationStr` is only a floor: the decoded buffer is authoritative, but a
+      // caller that measured a fraction of a second longer is not worth arguing
+      // with.
+      const holdMs = Math.min(
+        Math.max(Math.round(Math.max(decodedSec, parseDurationSeconds(opts.durationStr)) * 1000) + 450, 1200),
+        120000
+      )
+      this.log.info(`${opts.label}: recording ${holdMs}ms of audio`)
+      await new Promise((resolve) => setTimeout(resolve, holdMs))
+
+      await surface.mouseUpAt(spot.x, spot.y)
+      held = false
+
+      // The platform now owns a finished recording, and answering its send
+      // control is how it says so. Waiting for that control to exist is the cheap
+      // version of reading the chat back, and it catches the case that used to be
+      // reported as a success and then vanished: a recording with no audio in it,
+      // which the platform throws away rather than offering to send.
+      //
+      // Short on purpose. A press-and-hold mic *sends on release*, so the honest
+      // case for this loop is the other interaction — a tap that started
+      // hands-free recording — where the control is on screen before the release
+      // has finished. Waiting longer buys nothing and charges every voice note
+      // for it; callers with no control to find are expected to confirm against
+      // the conversation instead, not to treat its absence as a failure.
+      const spotToSend = await this.run<{ x: number; y: number } | null>(
+        `const b = await waitFor(() => (${opts.sendExpr}), 1200);
+         if (!b || !visible(b)) return null;
+         b.scrollIntoView({ block: 'center', inline: 'nearest' });
+         await sleep(20);
+         return centerOf(b);`,
+        { fallback: null, degradeOnError: false, label: `${opts.label}: await send control` }
+      )
+      if (!spotToSend) {
+        this.log.warn(`${opts.label}: no send control after the release`)
+        return false
+      }
+
+      await surface.clickAt(spotToSend.x, spotToSend.y)
+      this.log.info(`${opts.label}: voice note sent over push-to-talk`)
+      return true
+    } finally {
+      // A button left down leaves the page recording forever, so the release runs
+      // even on the failure paths above.
+      if (held) await surface.mouseUpAt(spot.x, spot.y)
+      await this.disarmVirtualMic()
+    }
   }
 
   /**
@@ -878,10 +1577,11 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     const label = opts.label ?? this.meta.id
 
     const injected = await this.run<boolean>(
-      `const c = await waitFor(() => pick(${this.q(opts.composer)}), 6000);
-       if (!c) return false;
+      `const file = await fileFromDataUrl(${this.q(opts.audioDataUrl)}, 'voice-note.ogg', 'audio/ogg');
+       const c = await waitFor(() => pick(${this.q(opts.composer)}), 6000);
+       if (!c || !file) return false;
        focusField(c);
-       return await pasteFile(c, ${this.q(opts.audioDataUrl)}, 'voice-note.ogg');`,
+       return pasteFile(c, file);`,
       { fallback: false, label: `${label}: attach audio` }
     )
     if (!injected) return false
@@ -933,8 +1633,26 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
       await new Promise((resolve) => setTimeout(resolve, opts.settleMs))
     }
 
-    await this.submitComposer(opts.sendSelector, opts.composer)
-    this.log.info('sent text message')
-    return true
+    if (await this.submitComposer(opts.sendSelector, opts.composer)) {
+      this.log.info('sent text message')
+      return true
+    }
+
+    // The first message of a conversation is the one that fails, and it fails
+    // because of what is *different* about it: the composer was reached by a click
+    // a moment ago rather than still holding focus from the last send, and the
+    // platform's send button is still re-rendering from empty to filled. One
+    // retry, now that both have settled, is what turns that into a sent message —
+    // and if it still does not take, the caller hears about it. This used to
+    // return `true` and log 'sent text message' either way, which is precisely
+    // how a dropped first message went unnoticed.
+    await this.settle(150)
+    if (await this.submitComposer(opts.sendSelector, opts.composer)) {
+      this.log.info('sent text message (on retry)')
+      return true
+    }
+
+    this.reportDegraded('Could not send the message')
+    return false
   }
 }

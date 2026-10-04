@@ -62,6 +62,9 @@ export const GEMINI_DEFINITION: ProviderDefinition = {
     ],
     generating: ['button[aria-label*="Stop"]', 'div.response-container.streaming'],
     stopButton: ['button[aria-label*="Stop"]', 'button.stop-icon'],
+    // Gemini renders a <message-actions> row under a response once it is done.
+    // Used as an accelerator, not a gate — see the field's contract in `types.ts`.
+    turnComplete: ['message-actions', 'message-actions button', '.response-container-actions'],
     // Narrow on purpose: a false positive here would block sending for no reason.
     rateLimited: ['div.limit-reached', 'div[class*="quota-exceeded"]']
   }

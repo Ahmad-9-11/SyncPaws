@@ -38,3 +38,6 @@ coverage/
 
 # Local backups of platform login sessions (contains real credentials)
 .session-backup/
+
+# Issue screenshots and temporary triage assets
+Issues/

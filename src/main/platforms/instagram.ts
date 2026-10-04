@@ -32,22 +32,45 @@
  * Instagram's hashed class names. Verified against Instagram web as of 2026-08.
  */
 import { PLATFORM_META } from '@shared/defaults'
-import type { ClipboardImage, SearchResult } from '@shared/types'
+import type { ClipboardImage, OutgoingMedia, SearchResult } from '@shared/types'
 import { fuzzyScore } from '@shared/fuzzy'
-import { BasePlatformAdapter, type LoginState } from './base-platform'
+import {
+  ALL_CONTACTS_MAX,
+  ALL_CONTACTS_TIMEOUT_MS,
+  BasePlatformAdapter,
+  type AllContactsOptions,
+  type LoginState
+} from './base-platform'
 import {
   collectPickerResults,
   deriveChatId,
   mergeContactRows,
+  parseInboxPage,
   parseInboxPayload,
   parseThreadIdPayload,
   parseThreadMessagesPayload,
   parseUserSearchPayload,
-  type IgContactRow
+  type IgContactRow,
+  type InboxPage
 } from './instagram-dom'
 
 const IG_ORIGIN = 'https://www.instagram.com'
 const INBOX_URL = `${IG_ORIGIN}/direct/inbox/`
+
+/**
+ * Threads per inbox request. Instagram's own client asks for 20-ish; asking for
+ * more is not faster, it is the same list served in bigger chunks.
+ */
+const INBOX_PAGE_SIZE = 50
+
+/**
+ * Consecutive inbox pages that added nothing before the walk gives up.
+ *
+ * Belt to the cursor's braces: `has_older: false` is the real end signal, but a
+ * cursor that stops advancing without saying so would otherwise re-read one page
+ * until the time budget ran out.
+ */
+const INBOX_IDLE_PAGES = 2
 
 /**
  * The app id Instagram's own web client sends with its JSON requests. Without it
@@ -108,6 +131,45 @@ const SEL = {
   loginForm: ['input[name="username"]', 'form#loginForm', 'a[href^="/accounts/login"]']
 } as const
 
+/**
+ * The voice-clip control in Instagram's DM composer, and the button that
+ * transmits what it recorded.
+ *
+ * Held as expressions rather than added to {@link SEL} because the voice-note
+ * flow needs the *element* — measured, pressed, held for the length of the clip,
+ * then released — where every other use of a selector list wants a click.
+ */
+const VOICE_BUTTON =
+  'pick(["div[role=\'button\'] svg[aria-label*=\'Voice\' i]", "svg[aria-label*=\'Voice\' i]", "svg[aria-label*=\'Audio\' i]", "button[aria-label*=\'Voice\' i]", "button[aria-label*=\'Audio\' i]"])'
+
+const VOICE_SEND =
+  'pick(["div[role=\'button\'][aria-label*=\'Send\' i]", "svg[aria-label*=\'Send\' i]", "button[type=\'submit\']", "button[aria-label*=\'Send\' i]"])'
+
+/**
+ * Peak sample amplitude below which a recording counts as silence — 0.1% of full
+ * scale. Far below anything a working microphone produces, far above the noise
+ * floor of an empty buffer; it catches a recorder that received no audio at all
+ * rather than judging how loudly someone spoke. Mirrors WhatsApp's threshold.
+ */
+const SILENT_PEAK = 0.001
+
+/**
+ * Markup that exists only once Instagram has taken an attachment into the DM
+ * composer — its remove control, and the thumbnail it renders.
+ *
+ * The `blob:` source is the strongest of the three and worth explaining: an
+ * attachment is a `File` built in the page, so its thumbnail is a local object
+ * URL. Every other image in a DM thread is served from Instagram's CDN over
+ * https, which is what makes "a blob image somewhere on the page" proof that
+ * something local is staged and not yet sent.
+ */
+const MEDIA_PREVIEW = [
+  '[aria-label*="Remove attachment" i]',
+  'div[aria-label*="Remove" i]',
+  'img[src^="blob:"]',
+  'video[src^="blob:"]'
+] as const
+
 export class InstagramAdapter extends BasePlatformAdapter {
   /**
    * Serialises every flow that *drives* the shared Instagram view (the picker,
@@ -166,6 +228,14 @@ export class InstagramAdapter extends BasePlatformAdapter {
   async search(query: string): Promise<SearchResult[]> {
     const trimmed = query.trim()
     if (!trimmed) return []
+
+    // Instagram reads its own JSON API rather than driving a visible search box,
+    // but it shares the page's single main thread with a send, so it still yields
+    // to one in flight — then runs anyway. `[]` is not a deferral here, it is
+    // "no matches", and blanking the popup's list mid-send is worse than a late
+    // answer.
+    await this.waitForSendIdle(1500)
+
     if (!(await this.isLoggedIn())) return []
 
     // Strip a leading '@' so typing '@nomiherex00' matches the handle
@@ -244,7 +314,78 @@ export class InstagramAdapter extends BasePlatformAdapter {
   async getRecentChats(limit: number): Promise<SearchResult[]> {
     if (!(await this.isLoggedIn())) return []
     const rows = await this.loadInbox(limit)
-    return rows.slice(0, Math.max(1, limit)).map((row) =>
+    return this.rowsToResults(rows.slice(0, Math.max(1, limit)))
+  }
+
+  /**
+   * Every conversation in the user's Instagram inbox, by following its own
+   * cursor.
+   *
+   * The odd one out among the three real adapters: Instagram exposes this as an
+   * API rather than a list on screen, so there is nothing to scroll — a page at
+   * a time is the natural shape, and `has_older` is an authoritative "there is
+   * more" that no DOM heuristic has to guess at.
+   *
+   * What it *doesn't* cover, deliberately: people the user has never DM'd cannot
+   * appear in the inbox, by definition. Those are only findable by searching, and
+   * Instagram's own search already handles that — so the index is built from the
+   * inbox and the search path fills in the rest.
+   */
+  override async getAllContacts(opts: AllContactsOptions = {}): Promise<SearchResult[]> {
+    const max = Math.min(Math.max(1, opts.max ?? ALL_CONTACTS_MAX), ALL_CONTACTS_MAX)
+    if (!(await this.isLoggedIn())) return []
+
+    await this.waitForSendIdle(1500)
+    if (this.isSending()) return this.getRecentChats(max)
+
+    const gathered = new Map<string, IgContactRow>()
+    const deadline = Date.now() + ALL_CONTACTS_TIMEOUT_MS
+    let cursor = ''
+    let idlePages = 0
+
+    for (;;) {
+      if (this.isSending()) break
+      const page = await this.loadInboxPage(cursor, max - gathered.size)
+      if (!page) break
+
+      let added = 0
+      for (const row of page.rows) {
+        const id = deriveChatId(row)
+        if (!id || gathered.has(id)) continue
+        gathered.set(id, row)
+        this.rememberUserId(row)
+        added++
+      }
+      if (added > 0) {
+        idlePages = 0
+        opts.onBatch?.(this.rowsToResults([...gathered.values()]))
+      } else {
+        idlePages++
+      }
+
+      // `cursor` empty means the inbox said there is nothing older. The idle
+      // counter is the backstop for a cursor that stops advancing without saying
+      // so, which would otherwise re-read one page on a loop until the budget ran
+      // out.
+      if (!page.cursor || idlePages >= INBOX_IDLE_PAGES) break
+      cursor = page.cursor
+      if (gathered.size >= max) break
+      if (Date.now() > deadline) break
+    }
+
+    return this.rowsToResults([...gathered.values()])
+  }
+
+  /**
+   * Inbox rows → results, with Instagram's own `last_activity_at` as the
+   * timestamp.
+   *
+   * Unlike WhatsApp and Telegram there is nothing to read here: the user is not
+   * driving a list, so their place in it cannot be disturbed, and the times come
+   * from the API rather than from a label that has to be parsed.
+   */
+  private rowsToResults(rows: readonly IgContactRow[]): SearchResult[] {
+    return rows.map((row) =>
       this.buildResult({
         chatId: deriveChatId(row),
         name: row.name,
@@ -256,6 +397,20 @@ export class InstagramAdapter extends BasePlatformAdapter {
         matchScore: 1
       })
     )
+  }
+
+  /** One page of the inbox, at `cursor` ('' for the newest). */
+  private async loadInboxPage(cursor: string, limit: number): Promise<InboxPage | null> {
+    const wanted = Math.min(INBOX_PAGE_SIZE, Math.max(1, limit))
+    const page = cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''
+    const payload = await this.fetchJson(
+      `/api/v1/direct_v2/inbox/?persistentBadging=true&limit=${wanted}&thread_message_limit=1${page}`,
+      'instagram: inbox page'
+    )
+    // null means the request itself failed — distinct from "an empty page", which
+    // is what a real end of the inbox looks like and must not be retried.
+    if (payload === null) return null
+    return parseInboxPage(payload, wanted)
   }
 
   // --- reading the account -------------------------------------------------
@@ -665,125 +820,71 @@ export class InstagramAdapter extends BasePlatformAdapter {
     })
   }
 
+  /**
+   * Send a file the user picked — a photo, a video, a document — through
+   * Instagram's own DM composer.
+   */
+  async sendMedia(chatId: string, media: OutgoingMedia): Promise<void> {
+    return this.withSendPriority(async () => {
+      await this.navigateToChat(chatId)
+      const ok = await this.attachMediaAndSend({
+        composer: SEL.composer,
+        media,
+        preview: MEDIA_PREVIEW,
+        sendSelector: SEL.sendButton.join(','),
+        label: 'instagram'
+      })
+      if (!ok) throw new Error(`Instagram: could not send ${media.name}`)
+    })
+  }
+
   async sendVoiceNote(chatId: string, audioDataUrl: string, duration?: string): Promise<void> {
     return this.withSendPriority(() => this.runSendVoiceNote(chatId, audioDataUrl, duration))
   }
 
+  /**
+   * Send a voice note through Instagram's own voice-clip button.
+   *
+   * Same two routes as WhatsApp's, and for the same reason: driving the real
+   * recorder produces a real voice note, and attaching the audio as a file is the
+   * honest fallback when the recorder cannot be driven at all. What this no longer
+   * does is press the voice button with a single click — a press and a release in
+   * the same tick, which for a hold-to-record control captures nothing — and then
+   * report success regardless.
+   */
   private async runSendVoiceNote(chatId: string, audioDataUrl: string, durationStr?: string): Promise<void> {
-    await this.navigateToChat(chatId)
-
-    this.log.info(`instagram: voice note sending initiated for chat ${chatId}`)
-
-    // 1. Check for Instagram's native voice clip / microphone button
-    const micSelector = 'pick(["div[role=\'button\'] svg[aria-label*=\'Voice\' i]", "svg[aria-label*=\'Voice\' i]", "svg[aria-label*=\'Audio\' i]", "button[aria-label*=\'Voice\' i]", "button[aria-label*=\'Audio\' i]"])'
-
-    const hasMic = await this.run<boolean>(
-      `return !!${micSelector};`,
-      { fallback: false, degradeOnError: false, label: 'instagram-vn: check mic' }
-    )
-
-    if (hasMic) {
-      const streamRes = await this.run<{ ok: boolean; duration: number }>(
-        `try {
-           window.__sp_audioCtx = window.__sp_audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-           if (window.__sp_audioCtx.state === 'suspended') {
-             await window.__sp_audioCtx.resume();
-           }
-
-           const dataUrl = ${this.q(audioDataUrl)};
-           const comma = dataUrl.indexOf(',');
-           const binary = atob(dataUrl.slice(comma + 1));
-           const bytes = new Uint8Array(binary.length);
-           for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-
-           const audioBuffer = await window.__sp_audioCtx.decodeAudioData(bytes.buffer.slice(0));
-           window.__sp_audioBuffer = audioBuffer;
-
-           const dest = window.__sp_audioCtx.createMediaStreamDestination();
-           window.__sp_voiceDest = dest;
-           window.__sp_voiceStream = dest.stream;
-
-           if (!window.__sp_gum_hooked) {
-             window.__sp_gum_hooked = true;
-             const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-             navigator.mediaDevices.getUserMedia = async function(constraints) {
-               if (constraints && constraints.audio && window.__sp_voiceStream) {
-                 return window.__sp_voiceStream;
-               }
-               return origGUM(constraints);
-             };
-           }
-           return { ok: true, duration: audioBuffer.duration };
-         } catch (err) {
-           console.error('Audio stream setup error', err);
-           return { ok: false, duration: 0 };
-         }`,
-        { fallback: { ok: false, duration: 0 }, degradeOnError: false, label: 'ig-vn: setup audio stream' }
-      )
-
-      if (streamRes.ok) {
-        const clicked = await this.clickElement(micSelector, { timeoutMs: 3000, label: 'ig-vn: click mic' })
-        if (clicked) {
-          await this.run(
-            `try {
-               if (window.__sp_audioCtx && window.__sp_audioBuffer && window.__sp_voiceDest) {
-                 if (window.__sp_audioCtx.state === 'suspended') {
-                   await window.__sp_audioCtx.resume();
-                 }
-                 if (window.__sp_currentSource) {
-                   try { window.__sp_currentSource.stop(); } catch {}
-                 }
-                 const source = window.__sp_audioCtx.createBufferSource();
-                 source.buffer = window.__sp_audioBuffer;
-                 source.connect(window.__sp_voiceDest);
-                 window.__sp_currentSource = source;
-                 source.start(0);
-                 return true;
-               }
-               return false;
-             } catch (e) {
-               console.error('AudioBuffer playback error', e);
-               return false;
-             }`,
-            { fallback: false, degradeOnError: false, label: 'ig-vn: play stream' }
-          )
-
-          let parsedSec = 0
-          if (durationStr) {
-            const parts = durationStr.split(':').map((p) => parseInt(p, 10))
-            if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-              parsedSec = parts[0] * 60 + parts[1]
-            }
-          }
-          const durationSec = streamRes.duration > 0 ? streamRes.duration : (parsedSec > 0 ? parsedSec : 3)
-          const waitMs = Math.min(Math.max(Math.round(durationSec * 1000), 1200), 120000)
-          await this.settle(waitMs + 450)
-
-          const sendSelector = 'pick(["div[role=\'button\'][aria-label*=\'Send\' i]", "svg[aria-label*=\'Send\' i]", "button[type=\'submit\']", "button[aria-label*=\'Send\' i]"])'
-          const sent = await this.clickElement(sendSelector, { timeoutMs: 3000, label: 'ig-vn: click send' })
-          if (!sent) {
-            await this.pressKey('Enter')
-          }
-          await this.settle(500)
-          this.log.info('instagram: native voice note sent via PTT stream')
-          return
-        }
-      }
+    // A silent clip decodes and uploads perfectly well, so neither route below
+    // would notice: the user would get a voice note that arrives, looks right and
+    // plays nothing. Measured up front and refused with a reason instead.
+    const clip = await this.probeAudioClip(audioDataUrl, 'ig-vn')
+    if (!clip) {
+      throw new Error('Instagram: the recording was empty (no audio reached the recorder)')
+    }
+    if (clip.peak < SILENT_PEAK) {
+      this.log.warn(`ig-vn: recording is silent (peak ${clip.peak.toFixed(5)}), not sending`)
+      throw new Error('Instagram: the recording came out silent — please record again')
     }
 
-    // 2. High-reliability fallback: inject audio file directly via paste & drop
-    this.log.info('instagram: sending voice note via audio file attachment fallback')
+    await this.navigateToChat(chatId)
+
+    const recorded = await this.sendVoiceNoteViaPushToTalk({
+      micExpr: VOICE_BUTTON,
+      sendExpr: VOICE_SEND,
+      audioDataUrl,
+      durationStr,
+      label: 'ig-vn'
+    })
+    if (recorded) return
+
+    this.log.warn('ig-vn: push-to-talk unavailable — attaching the audio as a file instead')
     const ok = await this.pasteAudioAndSend({
       composer: SEL.composer,
       audioDataUrl,
       sendSelector: SEL.sendButton.join(','),
-      settleMs: 1200,
+      settleMs: 1500,
       label: 'instagram'
     })
-
-    if (!ok) {
-      throw new Error('Instagram: could not transmit the voice note')
-    }
+    if (!ok) throw new Error('Instagram: the voice note could not be sent')
   }
 
   /**

@@ -61,6 +61,13 @@ export const CLAUDE_DEFINITION: ProviderDefinition = {
     ],
     generating: ['button[aria-label="Stop response"]', 'div[data-is-streaming="true"]'],
     stopButton: ['button[aria-label="Stop response"]', 'button[aria-label*="Stop"]'],
+    // Claude's per-message action bar mounts when the response finishes. Used as
+    // an accelerator, not a gate — see the field's contract in `types.ts`.
+    turnComplete: [
+      '[data-testid="action-bar-copy"]',
+      '[data-testid="action-bar-retry"]',
+      'div[data-testid="assistant-message"] [data-testid="action-bar"]'
+    ],
     // Narrow on purpose: a false positive here would block sending for no reason.
     rateLimited: ['[data-testid="rate-limit-banner"]', 'div[class*="rate-limit"]']
   }

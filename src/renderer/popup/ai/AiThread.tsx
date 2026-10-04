@@ -178,14 +178,31 @@ export function AiThread(): JSX.Element {
           {/* Action CTAs */}
           <div className="pt-1 flex flex-wrap items-center gap-2">
             {isAuthError && isWebSession && (
-              <button
-                type="button"
-                onClick={() => void handleSignIn()}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-accent text-white hover:bg-accent-hover text-fine font-semibold transition-colors shadow-2xs"
-              >
-                <OpenIcon size={13} />
-                <span>Sign in to {targetPresentation.displayName}</span>
-              </button>
+              <div className="flex flex-col items-center gap-1.5">
+                {/*
+                  The system browser leads, because it is the route that works:
+                  signing in to a Google account from inside the app's own window
+                  is refused by Google itself ("This browser or app may not be
+                  secure"), no matter what the window claims to be. The session the
+                  real browser produces is imported into the provider's persistent
+                  store, so this is a one-time step rather than a per-launch one.
+                */}
+                <button
+                  type="button"
+                  onClick={() => void handleSignIn(true)}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-accent text-white hover:bg-accent-hover text-fine font-semibold transition-colors shadow-2xs"
+                >
+                  <OpenIcon size={13} />
+                  <span>Sign in to {targetPresentation.displayName} in your browser</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignIn(false)}
+                  className="text-[11px] text-fg-subtle hover:text-fg underline underline-offset-2 transition-colors"
+                >
+                  Or sign in inside SyncPaws
+                </button>
+              </div>
             )}
 
             {lastUserMessage && (

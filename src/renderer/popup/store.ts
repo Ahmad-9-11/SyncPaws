@@ -6,7 +6,13 @@
  * components/hooks; this store is pure state + setters.
  */
 import { create } from 'zustand'
-import type { ClipboardImage, PlatformRuntimeStatus, SearchResult, SendResult } from '@shared/types'
+import type {
+  ClipboardImage,
+  OutgoingMedia,
+  PlatformRuntimeStatus,
+  SearchResult,
+  SendResult
+} from '@shared/types'
 
 /** Stable per-result key: platform-scoped, unique across the merged list. */
 export function resultKey(r: Pick<SearchResult, 'platformId' | 'chatId'>): string {
@@ -27,16 +33,31 @@ interface PopupState {
   /** Chosen fan-out targets, keyed by `resultKey`. */
   selected: Map<string, SearchResult>
   clipboardImage: ClipboardImage | null
+  /**
+   * A file the user chose to attach, held as bytes plus a display name.
+   *
+   * Only ever the shape main handed back — the renderer never sees, names or
+   * constructs a filesystem path; see `@main/media-picker`.
+   */
+  attachedMedia: OutgoingMedia | null
   statuses: PlatformRuntimeStatus[]
   sending: boolean
   /** Outcome of the most recent send, briefly surfaced then cleared. */
   sendResults: SendResult[] | null
   /** Bumped to force a re-run of the current search (e.g. when the popup reopens). */
   refreshNonce: number
+  /** Size of the whole cross-platform contact index, not just the loaded pages. */
+  contactsTotal: number
+  /** Where the next page of the idle contact list starts; `null` = exhausted. */
+  nextOffset: number | null
+  /** True while a further page of contacts is in flight. */
+  loadingMore: boolean
 
   setQuery: (query: string) => void
   setDraft: (draft: string) => void
   setResults: (results: SearchResult[]) => void
+  /** Extend `results` with a later page, skipping any row already present. */
+  appendResults: (results: SearchResult[]) => void
   setActiveChat: (chat: SearchResult | null) => void
   setLoading: (loading: boolean) => void
   setError: (error: string | null) => void
@@ -45,9 +66,13 @@ interface PopupState {
   toggleSelect: (result: SearchResult) => void
   clearSelection: () => void
   setClipboardImage: (image: ClipboardImage | null) => void
+  setAttachedMedia: (media: OutgoingMedia | null) => void
   setStatuses: (statuses: PlatformRuntimeStatus[]) => void
   setSending: (sending: boolean) => void
   setSendResults: (results: SendResult[] | null) => void
+  setContactsTotal: (total: number) => void
+  setNextOffset: (offset: number | null) => void
+  setLoadingMore: (loading: boolean) => void
   /** Trigger a re-run of the active search/recents query. */
   bumpRefresh: () => void
   /** Reset search inputs but preserve active open chat conversation */
@@ -66,10 +91,14 @@ export const usePopupStore = create<PopupState>((set) => ({
   highlight: -1,
   selected: new Map(),
   clipboardImage: null,
+  attachedMedia: null,
   statuses: [],
   sending: false,
   sendResults: null,
   refreshNonce: 0,
+  contactsTotal: 0,
+  nextOffset: null,
+  loadingMore: false,
 
   setQuery: (query) => set({ query }),
   setDraft: (draft) => set({ draft }),
@@ -81,6 +110,17 @@ export const usePopupStore = create<PopupState>((set) => ({
       highlight:
         results.length === 0 ? -1 : Math.min(Math.max(state.highlight, 0), results.length - 1)
     })),
+  appendResults: (incoming) =>
+    set((state) => {
+      // Dedupe on the way in: a page is fetched against the index as it was at
+      // request time, so a walk that finished in between can shift a contact into
+      // a later page it already appeared in. Appending a duplicate would give two
+      // rows one React key.
+      const seen = new Set(state.results.map(resultKey))
+      const fresh = incoming.filter((r) => !seen.has(resultKey(r)))
+      if (fresh.length === 0) return {}
+      return { results: [...state.results, ...fresh] }
+    }),
   setLoading: (loading) => set({ loading }),
   setError: (error) => set({ error }),
   setHighlight: (highlight) => set({ highlight }),
@@ -100,14 +140,22 @@ export const usePopupStore = create<PopupState>((set) => ({
     }),
   clearSelection: () => set({ selected: new Map() }),
   setClipboardImage: (clipboardImage) => set({ clipboardImage }),
+  setAttachedMedia: (attachedMedia) => set({ attachedMedia }),
   setStatuses: (statuses) => set({ statuses }),
   setSending: (sending) => set({ sending }),
   setSendResults: (sendResults) => set({ sendResults }),
+  setContactsTotal: (contactsTotal) => set({ contactsTotal }),
+  setNextOffset: (nextOffset) => set({ nextOffset }),
+  setLoadingMore: (loadingMore) => set({ loadingMore }),
   bumpRefresh: () => set((state) => ({ refreshNonce: state.refreshNonce + 1 })),
   softReset: () =>
     set((state) => ({
       query: '',
       draft: '',
+      // A staged file goes with the draft it was staged alongside. The popup
+      // closes on blur, so leaving one armed would mean a later Ctrl+Space and a
+      // stray Enter could send a file the user chose minutes ago and forgot.
+      attachedMedia: null,
       error: null,
       highlight: state.results.length > 0 ? 0 : -1,
       selected: new Map(),
@@ -119,6 +167,7 @@ export const usePopupStore = create<PopupState>((set) => ({
       query: '',
       draft: '',
       activeChat: null,
+      attachedMedia: null,
       error: null,
       highlight: state.results.length > 0 ? 0 : -1,
       selected: new Map(),

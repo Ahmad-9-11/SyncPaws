@@ -33,29 +33,43 @@ export function AiWorkspace({ onBack, onClose }: AiWorkspaceProps): JSX.Element 
     let unmounted = false
 
     async function init(): Promise<void> {
-      try {
-        const [convList, providerList] = await Promise.all([
-          window.syncpaws.ai.listConversations(),
-          window.syncpaws.ai.listProviders()
-        ])
+      // Main registers the AI channels a beat after the rest of the IPC contract:
+      // it has to open the conversation database first, and that is the slowest
+      // thing launch does. A popup opened inside that beat would otherwise fail
+      // once — `No handler registered for 'sp:ai:conversations:list'` — and stay
+      // blank for the rest of its life. So retry a few times rather than treat the
+      // first failure as the answer.
+      const ATTEMPTS = 6
+      for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+        try {
+          const [convList, providerList] = await Promise.all([
+            window.syncpaws.ai.listConversations(),
+            window.syncpaws.ai.listProviders()
+          ])
 
-        if (unmounted) return
-        setConversations(convList)
-        setProviders(providerList)
+          if (unmounted) return
+          setConversations(convList)
+          setProviders(providerList)
 
-        // Restore last active conversation or pick newest
-        const lastSavedId = localStorage.getItem('syncpaws_last_ai_conv_id')
-        const targetId =
-          (lastSavedId && convList.find((c) => c.id === lastSavedId)?.id) ||
-          convList[0]?.id
+          // Restore last active conversation or pick newest
+          const lastSavedId = localStorage.getItem('syncpaws_last_ai_conv_id')
+          const targetId =
+            (lastSavedId && convList.find((c) => c.id === lastSavedId)?.id) ||
+            convList[0]?.id
 
-        if (targetId) {
-          setActiveConversationId(targetId)
-          const detail = await window.syncpaws.ai.getConversation(targetId)
-          if (!unmounted) setActiveConversation(detail)
+          if (targetId) {
+            setActiveConversationId(targetId)
+            const detail = await window.syncpaws.ai.getConversation(targetId)
+            if (!unmounted) setActiveConversation(detail)
+          }
+          return
+        } catch {
+          if (unmounted) return
+          // Backing off linearly: the database opens in well under a second on a
+          // warm disk, and a cold one is worth a brief wait.
+          const wait = Math.min(150 * (attempt + 1), 1000)
+          await new Promise((resolve) => setTimeout(resolve, wait))
         }
-      } catch {
-        // ignore
       }
     }
 

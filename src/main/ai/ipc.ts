@@ -22,6 +22,8 @@ import type { ConversationStore } from './ConversationStore'
 import type { CredentialManager } from './CredentialManager'
 import type { ContextManager } from './ContextManager'
 import type { ProviderRegistry } from './ProviderRegistry'
+import { saveAiFile } from './file-download'
+import type { ProviderFile } from './providers/types'
 import type { AiSessionHost } from './session/ai-session-host'
 import type { AiAuthBridge } from './session/ai-auth-bridge'
 import type { IntegrationManager } from './updates/IntegrationManager'
@@ -144,6 +146,35 @@ export function registerAiIpc(deps: AiIpcDeps): void {
   })
 
   handle(Invoke.AiProvidersRevealLogin, async (req) => {
+    // The system browser is the *default*, and the in-app window is the opt-in.
+    // That way round, because the in-app window is the route Google refuses:
+    //
+    //  - "This browser or app may not be secure" is Google's answer to an
+    //    embedded browser attempting OAuth, and it is not a user-agent check —
+    //    the window that produced the report already strips `Electron/x.y.z`,
+    //    presents the `Google Chrome` client-hint brand, and emulates a matching
+    //    `navigator.userAgentData`. None of that moves the refusal, because the
+    //    refusal is about the embedded browser itself.
+    //  - `externalBrowser` used to be opt-in, so only the one CTA that passed it
+    //    reached Chrome. The Settings "Sign in" button and the model switcher both
+    //    called this channel with no options, and every one of those clicks
+    //    landed in the refused window. A caller now has to ask for the in-app
+    //    window explicitly (`externalBrowser: false`) to get it.
+    //  - The session Chrome produces is imported into the provider's persistent
+    //    partition by {@link AiAuthBridge}, which is what makes the *next* launch
+    //    sign-in-free rather than a repeat of this one.
+    if (req.externalBrowser !== false && deps.authBridge) {
+      try {
+        await deps.authBridge.openInChrome(req.providerId)
+        return
+      } catch (err) {
+        // The bridge binds a fixed loopback port the companion extension is
+        // injected on, so a second SyncPaws or a stray listener can stop it
+        // starting. That is a reason to use the window we still have, not to
+        // leave the user with a button that rejects.
+        log.warn(`sign-in bridge unavailable, using the in-app window: ${String(err)}`)
+      }
+    }
     if (deps.host) {
       deps.host.revealForLogin(req.providerId)
     } else if (deps.authBridge) {
@@ -259,6 +290,17 @@ export function registerAiIpc(deps: AiIpcDeps): void {
         let fullResponse = ''
         let reportedModelId: string | null = modelId || null
         let newExternalId: string | null = null
+        let files: ProviderFile[] = []
+        /**
+         * Whether this turn's provider-side thread id has already been written.
+         *
+         * The id is recorded the instant it is learned (below) rather than waiting
+         * for the turn to finish, because finishing is not guaranteed — an error, a
+         * cancel or a closed window all skip the write at the end, and losing it
+         * costs the user their thread: the next message opens a *second* chat with
+         * none of the history, which is exactly how that was reported.
+         */
+        let threadRecorded = false
 
         const stream = provider.streamResponse({
           context: assembled.package,
@@ -274,6 +316,17 @@ export function registerAiIpc(deps: AiIpcDeps): void {
             reportedModelId = event.modelId
           } else if (event.type === 'conversation') {
             newExternalId = event.externalConversationId
+            // Written here, not at the end of the turn. See `threadRecorded`.
+            store.recordProviderTurn({
+              conversationId,
+              providerId,
+              externalConversationId: newExternalId
+            })
+            threadRecorded = true
+          } else if (event.type === 'files') {
+            // Replace rather than append: the reader re-announces the whole list
+            // whenever it changes, so the latest is always the complete one.
+            files = event.files
           } else if (event.type === 'done') {
             if (!fullResponse && event.content) {
               fullResponse = event.content
@@ -291,15 +344,27 @@ export function registerAiIpc(deps: AiIpcDeps): void {
           content: fullResponse,
           providerId,
           modelId: reportedModelId,
-          handoffFrom
+          handoffFrom,
+          // Only the handle is kept, never the bytes: a generated file can be
+          // large, and the provider's page is the only thing that can resolve a
+          // `blob:` URL anyway.
+          attachments: files.map((file) => ({
+            name: file.name,
+            ext: file.ext ?? null,
+            url: file.url
+          }))
         })
 
-        // 6. Record turn against conversation providers
-        store.recordProviderTurn({
-          conversationId,
-          providerId,
-          externalConversationId: newExternalId ?? externalConversationId
-        })
+        // 6. Record turn against conversation providers — unless the thread id was
+        //    already written when it was learned, in which case this write is only
+        //    a duplicate that would double the turn count.
+        if (!threadRecorded) {
+          store.recordProviderTurn({
+            conversationId,
+            providerId,
+            externalConversationId: newExternalId ?? externalConversationId
+          })
+        }
 
         // Update active provider & model
         store.updateConversation(conversationId, {
@@ -329,5 +394,19 @@ export function registerAiIpc(deps: AiIpcDeps): void {
     })
 
     return { ok: true, requestId }
+  })
+
+  // --- Files a reply offered -------------------------------------------------
+
+  /**
+   * Save a file a provider offered alongside one of its replies.
+   *
+   * The renderer hands back the handle it was given rather than the bytes: the
+   * file lives behind the provider's own page, and a `blob:` URL is only
+   * meaningful to the session that minted it. Everything to do with naming and
+   * writing happens in `saveAiFile`, which the renderer cannot steer.
+   */
+  handle(Invoke.AiFileDownload, (req) => {
+    return saveAiFile({ registry, log }, req)
   })
 }

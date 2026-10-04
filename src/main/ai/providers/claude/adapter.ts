@@ -44,26 +44,6 @@ export class ClaudeProvider extends BaseWebSessionProvider {
   protected override renderPrompt(req: ProviderSendRequest): string {
     return super.renderPrompt(req).replace(/\n{3,}/g, '\n\n')
   }
-
-  override async listModels(): Promise<import('../types').AiModelOption[]> {
-    return [
-      {
-        modelId: 'claude-3-7-sonnet',
-        displayName: 'Claude 3.7 Sonnet',
-        approxContextWindow: 200_000
-      },
-      {
-        modelId: 'claude-3-5-sonnet',
-        displayName: 'Claude 3.5 Sonnet',
-        approxContextWindow: 200_000
-      },
-      {
-        modelId: 'claude-3-5-haiku',
-        displayName: 'Claude 3.5 Haiku',
-        approxContextWindow: 200_000
-      }
-    ]
-  }
 }
 
 export { CLAUDE_CAPABILITIES, CLAUDE_DEFINITION }

@@ -27,7 +27,14 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://127.0.0.1:49210/*", "http://localhost:49210/*"],
+      "matches": [
+        "http://127.0.0.1:49210/*",
+        "http://127.0.0.1:49211/*",
+        "http://127.0.0.1:49212/*",
+        "http://localhost:49210/*",
+        "http://localhost:49211/*",
+        "http://localhost:49212/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     },

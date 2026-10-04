@@ -16,7 +16,9 @@ import type {
   AppConfig,
   ChatMessage,
   ClipboardImage,
+  ContactPage,
   MascotCursorSample,
+  OutgoingMedia,
   PlatformId,
   PlatformMeta,
   PlatformRuntimeStatus,
@@ -44,6 +46,7 @@ export const Invoke = {
   // Search & contacts
   Search: 'sp:search',
   RecentContacts: 'sp:recent-contacts',
+  ListContacts: 'sp:contacts:list',
   GetChatMessages: 'sp:chat:messages',
   SendTyping: 'sp:chat:typing',
   OpenChat: 'sp:open-chat',
@@ -52,6 +55,9 @@ export const Invoke = {
   SendVoiceNote: 'sp:send-voicenote',
   PlayVoiceNote: 'sp:play-voicenote',
   GetClipboardImage: 'sp:clipboard:get',
+  /** Open the OS file chooser and read what the user picked, in the main process. */
+  PickMedia: 'sp:media:pick',
+  SendMedia: 'sp:send-media',
 
   // Platform lifecycle
   PlatformMeta: 'sp:platform:meta',
@@ -99,7 +105,8 @@ export const Invoke = {
   AiMemoryClearConversation: 'sp:ai:memory:clear-conversation',
   AiMemoryClearAll: 'sp:ai:memory:clear-all',
   AiMemoryDeleteEntry: 'sp:ai:memory:delete-entry',
-  AiMessageSend: 'sp:ai:message:send'
+  AiMessageSend: 'sp:ai:message:send',
+  AiFileDownload: 'sp:ai:file:download'
 } as const
 
 /** Fire-and-forget push channels (main → renderer via `webContents.send`). */
@@ -112,6 +119,20 @@ export const Events = {
   MascotCursor: 'sp:evt:mascot-cursor',
   MascotArmed: 'sp:evt:mascot-armed',
   MascotVisibility: 'sp:evt:mascot-visibility',
+  /**
+   * Late-arriving platform results for a query the popup already answered from
+   * cache. Pushed so a search can render instantly *and* still be enriched by
+   * the platforms a moment later, instead of making the user wait for the
+   * slower of the two.
+   */
+  SearchResultsLive: 'sp:evt:search-results-live',
+  /**
+   * The cross-platform contact index changed — a platform finished its
+   * all-contacts walk, or the user's own activity moved someone up it. The popup
+   * re-reads the pages it has loaded, which is also how it fills in progressively
+   * during a first, cold walk.
+   */
+  ContactsChanged: 'sp:evt:contacts-changed',
 
   // AI Streaming & Status events
   AiMessageStream: 'sp:evt:ai-message-stream',
@@ -145,6 +166,20 @@ export interface SendTypingRequest {
 /** Payload the popup sends when firing a fan-out send. */
 export interface SendClipboardRequest {
   targets: SendTarget[]
+  /**
+   * The image the popup is showing, carried as bytes rather than re-read from the
+   * OS clipboard on arrival.
+   *
+   * The popup already holds these exact bytes — it got them from the same
+   * `getCurrentImage()` the watcher emits — and sending them is what makes "the
+   * picture I can see" and "the picture being sent" the same picture. Re-reading
+   * the clipboard instead made every send a race against whatever the user copied
+   * next: the thumbnail stayed on screen while the clipboard underneath it moved
+   * on, so the send arrived with nothing to attach and failed. Optional because a
+   * caller with no image in hand (an older renderer, a test) still gets the old
+   * read-the-clipboard behaviour.
+   */
+  image?: ClipboardImage
 }
 
 /** Payload the popup sends to deliver a typed message to every chosen target. */
@@ -168,10 +203,40 @@ export interface PlayVoiceNoteRequest {
   text?: string
 }
 
+/**
+ * Result of the file chooser.
+ *
+ * `cancelled` is distinct from `files: []`: the popup must not clear an
+ * already-armed attachment because the user dismissed the dialog, and the two
+ * cases are otherwise indistinguishable.
+ */
+export interface PickMediaResponse {
+  cancelled: boolean
+  files: OutgoingMedia[]
+  /** Why a chosen file was refused (too large, unreadable) — shown, never silent. */
+  error?: string
+}
+
+/** Payload to deliver one picked file to every chosen target. */
+export interface SendMediaRequest {
+  targets: SendTarget[]
+  media: OutgoingMedia
+}
+
 /** Payload for opening a specific chat. */
 export interface OpenChatRequest {
   platformId: PlatformId
   chatId: string
+}
+
+/**
+ * Payload for one page of the contact index. `offset` is where the caller got to
+ * — the popup asks for the next page with the `nextOffset` it was last given, so
+ * the two can never disagree about where a page begins.
+ */
+export interface ListContactsRequest {
+  offset: number
+  limit: number
 }
 
 export interface AiCreateConversationRequest {
@@ -185,6 +250,31 @@ export interface AiSendMessageRequest {
   modelId: string
   text: string
   requestId: string
+}
+
+/**
+ * Ask for a file a provider offered alongside one of its replies.
+ *
+ * The bytes are never held by the popup: it passes back the handle it was given
+ * and the main process resolves it against the provider's own page, which is the
+ * only thing that can still reach a `blob:` URL it minted.
+ */
+export interface AiFileDownloadRequest {
+  providerId: string
+  /** The attachment's `url` — a page URL, or `sp:control:<n>`. */
+  url: string
+  /** What to save it as; sanitised in main before it touches the filesystem. */
+  name: string
+}
+
+export interface AiFileDownloadResponse {
+  ok: boolean
+  /** Where it landed, when it landed somewhere we chose. */
+  path?: string
+  /** True when the provider's own save flow took over and chose the location. */
+  viaProvider?: boolean
+  /** Why it did not work, phrased for the person who asked for the file. */
+  error?: string
 }
 
 export interface AiConnectProviderRequest {
@@ -212,6 +302,7 @@ export interface AiConversationDetail extends AiConversation {
 export interface InvokeContract {
   [Invoke.Search]: { request: { query: string }; response: SearchResult[] }
   [Invoke.RecentContacts]: { request: { limit: number }; response: SearchResult[] }
+  [Invoke.ListContacts]: { request: ListContactsRequest; response: ContactPage }
   [Invoke.GetChatMessages]: { request: GetChatMessagesRequest; response: ChatMessage[] }
   [Invoke.SendTyping]: { request: SendTypingRequest; response: void }
   [Invoke.OpenChat]: { request: OpenChatRequest; response: void }
@@ -220,6 +311,8 @@ export interface InvokeContract {
   [Invoke.SendVoiceNote]: { request: SendVoiceNoteRequest; response: SendResult[] }
   [Invoke.PlayVoiceNote]: { request: PlayVoiceNoteRequest; response: boolean }
   [Invoke.GetClipboardImage]: { request: void; response: ClipboardImage | null }
+  [Invoke.PickMedia]: { request: void; response: PickMediaResponse }
+  [Invoke.SendMedia]: { request: SendMediaRequest; response: SendResult[] }
 
   [Invoke.PlatformMeta]: { request: void; response: PlatformMeta[] }
   [Invoke.PlatformStatuses]: { request: void; response: PlatformRuntimeStatus[] }
@@ -267,6 +360,10 @@ export interface InvokeContract {
     response: void
   }
   [Invoke.AiMessageSend]: { request: AiSendMessageRequest; response: { ok: boolean; requestId: string } }
+  [Invoke.AiFileDownload]: {
+    request: AiFileDownloadRequest
+    response: AiFileDownloadResponse
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -278,10 +375,28 @@ export interface ClipboardArmedEvent {
   image: ClipboardImage | null
 }
 
+/**
+ * Platform results that arrived after the popup had already rendered an instant
+ * cached answer. `query` is what the renderer must match against — by the time
+ * this lands the user may have typed further, and results for a query they have
+ * moved past must be dropped rather than flashed on screen.
+ */
+export interface SearchResultsLiveEvent {
+  query: string
+  results: SearchResult[]
+}
+
+/** The contact index changed; the popup re-reads the pages it has loaded. */
+export interface ContactsChangedEvent {
+  /** How many contacts the index holds now, so the UI can show progress. */
+  total: number
+  /** True once every platform has finished its walk. */
+  complete: boolean
+}
+
 export interface AiMessageStreamEvent {
   requestId: string
-  chunk: string
-}
+  chunk: string}
 
 export interface AiMessageDoneEvent {
   requestId: string
@@ -306,6 +421,8 @@ export interface EventContract {
   [Events.MascotCursor]: MascotCursorSample
   [Events.MascotArmed]: { armed: boolean }
   [Events.MascotVisibility]: { visible: boolean }
+  [Events.SearchResultsLive]: SearchResultsLiveEvent
+  [Events.ContactsChanged]: ContactsChangedEvent
 
   // AI Events
   [Events.AiMessageStream]: AiMessageStreamEvent

@@ -14,7 +14,7 @@
  * subclass for its recommended approach.
  */
 import type { PlatformSurface, AdapterContext } from './base-platform'
-import type { SearchResult } from '@shared/types'
+import type { SearchResult, OutgoingMedia } from '@shared/types'
 import { BasePlatformAdapter } from './base-platform'
 
 export abstract class StubPlatformAdapter extends BasePlatformAdapter {
@@ -71,6 +71,20 @@ export abstract class StubPlatformAdapter extends BasePlatformAdapter {
 
   async sendText(_chatId: string, _text: string): Promise<void> {
     // TODO(stub): implement send once the API/automation path is chosen.
+    this.ctx?.onStatusChange('degraded', this.comingSoonHint)
+    throw new Error(`${this.meta.displayName}: ${this.comingSoonHint}`)
+  }
+
+  /**
+   * Present so the message names the *actual* reason, not the generic one.
+   *
+   * Omitting it would still fail honestly — the controller refuses any adapter
+   * without `sendMedia` and says the platform "cannot receive attachments yet" —
+   * but every other action on a stub answers with the coming-soon hint, and an
+   * attachment is not a missing feature in the same sense. It is the same
+   * missing platform.
+   */
+  async sendMedia(_chatId: string, _media: OutgoingMedia): Promise<void> {
     this.ctx?.onStatusChange('degraded', this.comingSoonHint)
     throw new Error(`${this.meta.displayName}: ${this.comingSoonHint}`)
   }

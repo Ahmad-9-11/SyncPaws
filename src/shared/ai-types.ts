@@ -19,6 +19,31 @@ import type { AiTransportKind, ProviderCapabilities } from './ai-providers'
 
 export type AiRole = 'user' | 'assistant' | 'system'
 
+/**
+ * A file a provider offered alongside one of its replies.
+ *
+ * SyncPaws never receives the bytes here — only a way to ask for them, resolved
+ * on demand while the provider's own page is still holding the file. That keeps a
+ * generated document out of the SQLite store and out of every state broadcast.
+ */
+export interface AiAttachment {
+  /** What to save it as. */
+  name: string
+  /** Lowercase extension without the dot, when known. Chooses the chip's icon. */
+  ext?: string | null
+  /**
+   * How the provider's own page should be asked for the bytes: a URL it can
+   * still fetch (`blob:`, `https:`, `data:`), or `sp:control:<n>` — the n-th
+   * download control in that turn, which gets clicked because providers that
+   * render download as a button only produce the file when it is pressed.
+   *
+   * Deliberately best-effort across sessions: a `blob:` URL belongs to the page
+   * that minted it, so it stops resolving once the provider's view reloads, and
+   * asking for it again then fails honestly rather than silently saving nothing.
+   */
+  url: string
+}
+
 /** A single turn in a SyncPaws conversation. */
 export interface AiMessage {
   id: string
@@ -39,6 +64,8 @@ export interface AiMessage {
    * thread draw a handoff marker without re-deriving it from the message list.
    */
   handoffFrom?: string | null
+  /** Files this turn offered for download, in the order the provider showed them. */
+  attachments?: AiAttachment[] | null
   usage?: { inputTokens: number; outputTokens: number } | null
   metadata?: Record<string, unknown> | null
 }

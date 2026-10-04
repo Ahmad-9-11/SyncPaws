@@ -68,7 +68,6 @@ export function createDefaultConfig(): AppConfig {
     focusMode: false,
     mascotEnabled: true,
     mascotPosition: null,
-    recentContactsLimit: 8,
     priorityContacts: [],
     notificationsEnabled: true,
     notificationMode: 'all',

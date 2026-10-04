@@ -228,6 +228,11 @@ export function rankSearchResults(
  * platform they're reachable on; the surfaced `preferredPlatform` honours a
  * learned preference when present, else the platform with the most recent
  * activity.
+ *
+ * A person therefore holds at most one chat per platform. That is what makes
+ * the result a list of *destinations*, not a list of names: two chats on the
+ * same platform are two places to send something, however similar they look
+ * (see {@link bucketKeyFor}).
  */
 export function mergeContacts(
   results: SearchResult[],
@@ -240,7 +245,7 @@ export function mergeContacts(
 
   const groups = new Map<string, SearchResult[]>()
   for (const result of visible) {
-    const key = identityKey(result.name)
+    const key = bucketKeyFor(groups, identityKey(result.name), result)
     const bucket = groups.get(key)
     if (bucket) bucket.push(result)
     else groups.set(key, [result])
@@ -273,4 +278,34 @@ export function mergeContacts(
       (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) ||
       a.displayName.localeCompare(b.displayName)
   )
+}
+
+/**
+ * Which group a row belongs to, given the groups built so far.
+ *
+ * Normally this is just the name's identity key — that is the whole point of
+ * the merge, and it is what folds "Mike Ross" and "Michael Ross" into one
+ * person reachable on two platforms.
+ *
+ * The exception is a second chat on a platform the person is *already* on. A
+ * WhatsApp DM with Alex and a WhatsApp group called Alex are two destinations
+ * that happen to share a label; folding them together would surface one and
+ * silently drop the other, and a contact list that claims to be complete cannot
+ * be allowed to lose a destination. Such a row gets a private key of its own, so
+ * it survives as its own entry while still being found by the same searches.
+ */
+function bucketKeyFor(
+  groups: Map<string, SearchResult[]>,
+  base: string,
+  result: SearchResult
+): string {
+  const primary = groups.get(base)
+  if (!primary) return base
+  const samePlatform = primary.filter((r) => r.platformId === result.platformId)
+  // A different platform merges; so does the identical chat arriving twice.
+  if (samePlatform.length === 0) return base
+  if (samePlatform.some((r) => r.chatId === result.chatId)) return base
+  // A NUL cannot survive identityKey's normalisation, so this synthetic key can
+  // never collide with a real one.
+  return `${base}\0${result.platformId}:${result.chatId}`
 }

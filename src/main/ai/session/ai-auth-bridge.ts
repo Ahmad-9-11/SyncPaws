@@ -20,6 +20,16 @@ export interface AiAuthBridgeOptions {
   onProviderConnected?: (providerId: string) => void
 }
 
+/**
+ * The loopback ports the sign-in bridge may bind, in order of preference.
+ *
+ * Fixed rather than ephemeral because the companion Chrome extension is injected
+ * into this page by URL match — a port it does not list is a port it never runs
+ * on. Keep these in step with `content_scripts.matches` in
+ * `extension/syncpaws-companion/manifest.json`.
+ */
+const AUTH_BRIDGE_PORTS = [49210, 49211, 49212] as const
+
 export class AiAuthBridge {
   private server: http.Server | null = null
   private port = 49210
@@ -40,8 +50,37 @@ export class AiAuthBridge {
       return this.port
     }
 
+    // The port is part of a contract with the companion extension, not an
+    // implementation detail: its content script is injected by URL match, so it
+    // only loads on the ports below. This used to fall back to a *random* free
+    // port, which silently broke the one auth method that can actually read the
+    // session — `chrome.cookies` sees `httpOnly` cookies, `document.cookie` (the
+    // bookmarklet) never does, so a random port left users with a method that
+    // imports a useless cookie set while claiming to have connected. Staying
+    // inside a known set keeps the extension working; running out of ports is
+    // reported rather than quietly downgraded.
+    for (const candidate of AUTH_BRIDGE_PORTS) {
+      const bound = await this.tryListen(candidate)
+      if (bound) {
+        this.port = candidate
+        this.log.info(`[auth-bridge] listening on http://127.0.0.1:${this.port}`)
+        return this.port
+      }
+    }
+
+    throw new Error(
+      `SyncPaws could not open its local sign-in port (tried ${AUTH_BRIDGE_PORTS.join(', ')}). ` +
+        'Another SyncPaws window may already be running.'
+    )
+  }
+
+  /**
+   * Bind the loopback server to one port, resolving `false` when that port is
+   * taken so the caller can move on to the next.
+   */
+  private tryListen(port: number): Promise<boolean> {
     return new Promise((resolve) => {
-      this.server = http.createServer((req, res) => {
+      const server = http.createServer((req, res) => {
         this.handleRequest(req, res).catch((err) => {
           this.log.error(`[auth-bridge] request error: ${String(err)}`)
           res.writeHead(500, { 'Content-Type': 'application/json' })
@@ -49,26 +88,25 @@ export class AiAuthBridge {
         })
       })
 
-      this.server.on('error', (err: any) => {
+      const onError = (err: NodeJS.ErrnoException): void => {
+        server.removeListener('listening', onListening)
         if (err.code === 'EADDRINUSE') {
-          this.log.info(`[auth-bridge] Port ${this.port} in use, trying dynamic port...`)
-          this.server?.listen(0, '127.0.0.1', () => {
-            const addr = this.server?.address()
-            if (addr && typeof addr === 'object') {
-              this.port = addr.port
-              this.log.info(`[auth-bridge] listening on http://127.0.0.1:${this.port}`)
-              resolve(this.port)
-            }
-          })
+          this.log.info(`[auth-bridge] port ${port} is in use, trying the next one`)
         } else {
-          this.log.error(`[auth-bridge] server error: ${String(err)}`)
+          this.log.error(`[auth-bridge] could not bind port ${port}: ${String(err)}`)
         }
-      })
+        resolve(false)
+      }
+      const onListening = (): void => {
+        server.removeListener('error', onError)
+        this.server?.close()
+        this.server = server
+        resolve(true)
+      }
 
-      this.server.listen(this.port, '127.0.0.1', () => {
-        this.log.info(`[auth-bridge] listening on http://127.0.0.1:${this.port}`)
-        resolve(this.port)
-      })
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(port, '127.0.0.1')
     })
   }
 
@@ -563,6 +601,13 @@ export class AiAuthBridge {
     <div class="step-card">
       <div class="step-title">Method 3 — Bookmarklet</div>
       <p>Drag this button to your bookmarks bar, open ${displayName}, and click it:</p>
+      <p style="margin: 6px 0 10px 0; font-size: 12px; color: #f59e0b;">
+        ⚠️ Last resort. A bookmarklet runs as page script, so it cannot see
+        <code style="background:#111;padding:1px 5px;border-radius:4px;">HttpOnly</code> cookies — and
+        every provider's actual session token is one. Use Method 1 (extension) or copy the
+        <code style="background:#111;padding:1px 5px;border-radius:4px;">Cookie</code> request header from
+        Chrome's DevTools into Method 2 instead.
+      </p>
       <div class="bookmarklet-box">
         <a class="bookmarklet-link" href="javascript:(function(){const token=(document.cookie.match(/(__Secure-next-auth\\.session-token|sessionKey)=([^;]+)/)||[])[2]||'';fetch('http://127.0.0.1:${this.port}/api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({providerId:'${providerId}',cookieString:document.cookie,token:token,url:location.href})}).then(r=>r.json()).then(d=>{if(d.ok){alert('🐾 SyncPaws: Successfully connected ${displayName}!');}else{alert('Sync error: '+(d.error||'Unknown'));}}).catch(e=>alert('Sync error: '+e.message));})();" title="Drag to Bookmarks Bar">
           🐾 Sync ${displayName} to SyncPaws

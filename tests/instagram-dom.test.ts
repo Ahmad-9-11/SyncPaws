@@ -347,5 +347,60 @@ describe('parseThreadMessagesPayload', () => {
     expect(msgs.find((m) => m.id === 'like-1')!.text).toBe('❤️')
     expect(msgs.find((m) => m.id === 'photo-1')!.text).toBe('📷 [Photo]')
   })
+
+  it('gives a voice note its audio, length and waveform, so it can actually be played', () => {
+    const voicePayload = {
+      thread: {
+        items: [
+          {
+            item_id: 'voice-1',
+            user_id: '456',
+            timestamp: 1600000003000000,
+            item_type: 'voice_media',
+            voice_media: {
+              media: {
+                audio: {
+                  audio_src: 'https://scontent.cdninstagram.com/v/t69/voice.mp4',
+                  duration: 7400,
+                  waveform_data: [0, 25, 100, 50]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+    const [msg] = parseThreadMessagesPayload(voicePayload, '123')
+    expect(msg.type).toBe('voice')
+    // Without this the bubble is a waveform with nothing behind it: the popup
+    // has nowhere to get the audio from, so the play button can only ever fail.
+    expect(msg.mediaUrl).toBe('https://scontent.cdninstagram.com/v/t69/voice.mp4')
+    expect(msg.audioDuration).toBe('0:07')
+    // Normalised to the 0..1 the renderer scales by, and floored so a silent bar
+    // still draws something — the raw range Instagram uses is not documented.
+    expect(msg.audioWaveform).toEqual([0.08, 0.25, 1, 0.5])
+  })
+
+  it('still reads a duration when the voice payload nests it differently', () => {
+    const flatDuration = {
+      thread: {
+        items: [
+          {
+            item_id: 'voice-2',
+            user_id: '123',
+            item_type: 'voice_media',
+            // The older shape: the length sits on `voice_media` itself rather than
+            // under `media.audio` where current payloads keep it.
+            voice_media: { duration: 63000 }
+          }
+        ]
+      }
+    }
+    const [msg] = parseThreadMessagesPayload(flatDuration, '123')
+    expect(msg.audioDuration).toBe('1:03')
+    // No audio URL in the payload — reported honestly as absent rather than
+    // as an empty string the player would try to load.
+    expect(msg.mediaUrl).toBeUndefined()
+  })
 })
 

@@ -23,7 +23,12 @@ export function ModelSwitcher(): JSX.Element {
   const activeModel = activeProvider?.models.find((m) => m.modelId === selectedModelId)
 
   const activeDisplayName = activePresentation.displayName
-  const activeModelDisplay = activeModel?.displayName || (isWebSessionProviderId(selectedProviderId) ? 'Web Session' : selectedModelId)
+  // A web session has no model SyncPaws can name or set — the provider's own site
+  // is where that lives — so the trigger says that outright rather than printing
+  // whichever model name the adapter happened to guess.
+  const activeModelDisplay = isWebSessionProviderId(selectedProviderId)
+    ? 'Site model'
+    : activeModel?.displayName || selectedModelId
   const activeColor = activePresentation.color
 
   // Close on outside click
@@ -81,6 +86,16 @@ export function ModelSwitcher(): JSX.Element {
           <div>
             <div className="px-2 py-1 text-micro font-semibold uppercase tracking-wider text-fg-subtle">
               AI Web Sessions (Local)
+            </div>
+            {/*
+              SyncPaws types into these sites as the user, so the model in force is
+              the one the site itself has selected. Saying so is the whole point:
+              the alternative is naming a model we cannot set, which reads as the
+              app having changed it behind the user's back.
+            */}
+            <div className="px-2 pb-1 text-micro text-fg-subtle leading-snug">
+              Each AI answers with the model selected on its own site. SyncPaws sends
+              your message and reads the reply back — it never changes the model.
             </div>
             <div className="space-y-1 mt-1">
               {webSessions.map((p) => {

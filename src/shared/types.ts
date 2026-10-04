@@ -186,6 +186,25 @@ export interface SearchResult {
 }
 
 /**
+ * A page of the cross-platform contact index.
+ *
+ * The contact list is far too long to ship whole — a real account can hold
+ * thousands of chats — so it is paged rather than truncated. `nextOffset` is
+ * `null` once the end is reached, which is the UI's signal to stop asking: an
+ * empty page and an exhausted list are different states, and a scroll handler
+ * needs to tell them apart.
+ */
+export interface ContactPage {
+  items: SearchResult[]
+  /** Where this page started, echoed back so a late response can be ignored. */
+  offset: number
+  /** Total contacts in the index, after hidden contacts are removed. */
+  total: number
+  /** Offset to request next, or `null` when the list is exhausted. */
+  nextOffset: number | null
+}
+
+/**
  * A de-duplicated person merged across platforms for the "recent contacts"
  * view. Groups the same human's chats on different platforms by matching
  * display name / alias.
@@ -244,10 +263,49 @@ export interface SendHistoryEntry {
   id: string
   platformId: PlatformId
   contactName: string
-  /** What was sent — a text message, clipboard image, or voice note. */
-  kind: 'image' | 'text' | 'voice'
+  /** What was sent — a text message, image, voice note, video or other file. */
+  kind: 'image' | 'text' | 'voice' | 'video' | 'file'
   timestamp: number
 }
+
+/**
+ * A file the user picked to send as an attachment.
+ *
+ * The bytes travel as a data URL and the name as a plain basename — the only
+ * shape the renderer is ever allowed to hold. It has no filesystem access and
+ * cannot name a path; the file chooser runs in the main process, which reads the
+ * bytes and hands back this. Adapters rebuild a real `File` from it inside the
+ * platform's own page, so a file chosen for a DM is never written to disk.
+ */
+export interface OutgoingMedia {
+  /** Basename only, reduced to a safe filename before it leaves the main process. */
+  name: string
+  /** MIME type, e.g. `image/png`, `video/mp4`. */
+  mime: string
+  /** base64 data URL carrying the bytes. */
+  dataUrl: string
+  /**
+   * How the platform should be handed the file. Decides *how* it is attached,
+   * not how it is treated: images go in as a paste (what a real Ctrl+V does, and
+   * the only mechanism that can't land in a sticker picker), while video and
+   * documents have no clipboard form and must be dropped.
+   */
+  kind: 'image' | 'video' | 'document'
+  byteLength: number
+}
+
+/**
+ * Largest attachment SyncPaws will carry, in bytes.
+ *
+ * The bytes ride to the platform as a base64 data URL, so this is also a bound
+ * on the string that crosses IPC and sits in the renderer's memory: base64 costs
+ * about a third more than the file, and the IPC payload is a structured clone of
+ * the whole thing. 25 MB comfortably covers a screenshot, a photo and a short
+ * video clip, and refuses the case this path is bad at — a file large enough that
+ * carrying it in memory would stall the app. The picker says so plainly rather
+ * than truncating.
+ */
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 // ---------------------------------------------------------------------------
 // Config / settings
@@ -276,8 +334,6 @@ export interface AppConfig {
   mascotEnabled: boolean
   /** Stored coordinates of the floating mascot widget. Null = default corner. */
   mascotPosition?: { x: number; y: number } | null
-  /** Number of recent contacts to show in the default popup view. */
-  recentContactsLimit: number
   /** Priority contacts that trigger live desktop notifications on incoming messages. */
   priorityContacts?: string[]
   /** Whether desktop notifications for priority contacts are active. */

@@ -15,7 +15,6 @@ describe('createDefaultConfig', () => {
     expect(cfg.theme).toBe('auto')
     expect(cfg.focusMode).toBe(false)
     expect(cfg.mascotEnabled).toBe(true)
-    expect(cfg.recentContactsLimit).toBe(8)
     expect(cfg.contactPreferences).toEqual({})
   })
 

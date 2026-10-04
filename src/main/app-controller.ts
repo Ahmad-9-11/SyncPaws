@@ -22,6 +22,8 @@ import { is } from '@electron-toolkit/utils'
 import type {
   AppConfig,
   ClipboardImage,
+  ContactPage,
+  OutgoingMedia,
   PlatformId,
   PlatformMeta,
   PlatformRuntimeStatus,
@@ -33,12 +35,14 @@ import type {
 } from '@shared/types'
 import { PLATFORM_IDS } from '@shared/types'
 import { PLATFORM_META, PLATFORM_META_LIST } from '@shared/defaults'
-import { rankSearchResults, mergeContacts, identityKey } from '@shared/ranking'
+import { rankSearchResults, identityKey } from '@shared/ranking'
+import { buildContactIndex, pageContacts, type ContactIndex } from '@shared/contact-index'
 import { Events, type EventChannel, type EventPayload } from '@shared/ipc-channels'
-import type { OpenChatRequest, SendClipboardRequest, SendTextRequest, SendVoiceNoteRequest, PlayVoiceNoteRequest } from '@shared/ipc-channels'
+import type { ListContactsRequest, OpenChatRequest, SendClipboardRequest, SendTextRequest, SendVoiceNoteRequest, PlayVoiceNoteRequest, PickMediaResponse, SendMediaRequest } from '@shared/ipc-channels'
 import { logger } from './logger'
 import { envString } from './env'
 import { ConfigStore } from './store/config-store'
+import { ContactCacheStore } from './store/contact-cache-store'
 import { SendHistory } from './services/send-history'
 import { AvatarCache } from './services/avatar-cache'
 import { ThemeService } from './services/theme'
@@ -46,9 +50,11 @@ import { ClipboardWatcher } from './services/clipboard-watcher'
 import { MascotCursorTracker } from './services/mascot-cursor'
 import { applyLaunchOnStartup } from './services/startup'
 import { runSelfTest } from './services/self-test'
+import { pickMedia } from './media-picker'
 import { ViewHost } from './views/view-host'
 import { createAdapter } from './platforms/registry'
 import type { AdapterContext, PlatformAdapter } from './platforms/base-platform'
+import { ALL_CONTACTS_MAX } from './platforms/base-platform'
 import { PopupWindow, type Anchor } from './windows/popup'
 import { SettingsWindow } from './windows/settings'
 import { MascotWindow } from './windows/mascot'
@@ -64,9 +70,49 @@ import { AiAuthBridge } from './ai/session/ai-auth-bridge'
 import { IntegrationManager } from './ai/updates/IntegrationManager'
 import { registerAiIpc } from './ai/ipc'
 
+/**
+ * How often the priority-contact notification sweep runs.
+ *
+ * Deliberately unhurried: each sweep scrapes every enabled platform's chat list,
+ * which is the heaviest background read the app performs, and a notification
+ * arriving a few seconds later costs nothing (see {@link startPriorityWatcher},
+ * which also suppresses sweeps while a send is in flight).
+ */
+const PRIORITY_SWEEP_INTERVAL_MS = 20_000
+
+/**
+ * Shortest gap between two {@link Events.ContactsChanged} pushes.
+ *
+ * The popup re-reads the pages it has loaded on every push, so the event is a
+ * round trip rather than a free signal. A walk emits a batch roughly every
+ * settle period, and one push per batch would be dozens of re-reads for a list
+ * the user can watch filling in anyway — this keeps it to a handful per walk.
+ */
+const CONTACTS_PUSH_INTERVAL_MS = 700
+
+/**
+ * How long {@link AppController.listContacts} is willing to make the popup wait
+ * for a cold index before answering with what it has.
+ *
+ * The first paint after a launch is competing with logins and page loads; a
+ * partial list that fills in beats a spinner that hides an already-correct
+ * answer for however long the slowest platform takes.
+ */
+const COLD_START_BUDGET_MS = 2500
+
+/**
+ * How much of the contact index an empty search returns.
+ *
+ * The popup pages the index directly now, so this only serves the contact
+ * pickers in Settings, which ask for "everyone recent" when their box is
+ * cleared. Small on purpose: it renders into a short dropdown, not a list.
+ */
+const EMPTY_QUERY_HEAD = 12
+
 export class AppController {
   private readonly log = logger.scoped('controller')
   private readonly config = new ConfigStore()
+  private readonly contactStore = new ContactCacheStore()
   private readonly history = new SendHistory()
   private readonly avatars = new AvatarCache()
   private readonly theme = new ThemeService()
@@ -87,6 +133,8 @@ export class AppController {
   private contextManager!: ContextManager
 
   private readonly adapters = new Map<PlatformId, PlatformAdapter>()
+  /** In-flight {@link ensureAdapter} calls, so concurrent callers share one. */
+  private readonly adapterBuilds = new Map<PlatformId, Promise<PlatformAdapter | null>>()
   private readonly statuses = new Map<PlatformId, PlatformRuntimeStatus>()
   private locked = false
 
@@ -122,50 +170,21 @@ export class AppController {
 
   // --- lifecycle -----------------------------------------------------------
 
-  /** Bring everything up. Called once, after `app.whenReady()`. */
+  /**
+   * Bring everything up. Called once, after `app.whenReady()`.
+   *
+   * Ordered by what the user meets first rather than by dependency: the tray, the
+   * global shortcut and the mascot *are* what "the app started" means to someone
+   * sitting in front of it, and none of them needs a database. The AI subsystem —
+   * which does — is kicked off at the very end and deliberately not awaited; see
+   * {@link initAiSubsystem}.
+   */
   async start(): Promise<void> {
-    this.conversationStore = await ConversationStore.create()
-    this.credentialManager = new CredentialManager(this.conversationStore)
-    this.aiSessionHost = new AiSessionHost(logger)
-
-    const onConnected = async (providerId: string): Promise<void> => {
-      try {
-        const provider = this.providerRegistry.get(providerId)
-        if (provider) {
-          await provider.connect({ interactive: false })
-        }
-        this.conversationStore.recordProviderConnection(providerId)
-        const statuses = await this.providerRegistry.getAllStatuses()
-        this.send(Events.AiProvidersChanged as any, statuses as any, this.statusTargets())
-        // Bring SyncPaws popup directly to front and switch to AI Workspace
-        this.openPopupWithAi(providerId)
-      } catch (err) {
-        logger.warn(`Failed to refresh provider on connect: ${String(err)}`)
-        this.openPopupWithAi(providerId)
-      }
-    }
-
-    this.aiSessionHost.setOnLoginDetected(onConnected)
-
-    this.aiAuthBridge = new AiAuthBridge({
-      log: logger.scoped('ai-auth-bridge'),
-      store: this.conversationStore,
-      onProviderConnected: onConnected
-    })
-    this.integrationManager = new IntegrationManager({
-      log: logger.scoped('integration-manager'),
-      directory: join(app.getPath('userData'), 'integrations')
-    })
-    this.providerRegistry.init({
-      host: this.aiSessionHost,
-      credentials: this.credentialManager,
-      updates: this.integrationManager
-    })
-    this.contextManager = new ContextManager(
-      this.conversationStore,
-      this.providerRegistry,
-      this.credentialManager
-    )
+    // Before anything can ask: seed the cache from the previous session, so the
+    // first search and the first paint of the contact list have real rows to
+    // work with while the platforms are still logging in. The walk corrects
+    // them shortly afterwards.
+    this.seedContactsFromDisk()
 
     const cfg = this.config.get()
 
@@ -199,10 +218,13 @@ export class AppController {
 
     // Eagerly pre-warm logins for enabled platforms on launch so sessions are
     // authenticated and responsive before the user hits the shortcut.
-    // Delay platform warmup briefly so the popup renderer and dev server load cleanly first
-    setTimeout(() => {
-      void this.warmEnabledPlatforms()
-    }, 600)
+    //
+    // Not delayed any more. This used to wait 600ms "so the popup renderer and
+    // dev server load cleanly first", which in practice just meant every platform
+    // login — and therefore the whole contact index behind them — started 600ms
+    // later than it had to, for the sake of a renderer that is a separate process
+    // and a couple of hundred kilobytes.
+    void this.warmEnabledPlatforms()
 
     // A live check against the user's real sessions, when asked for. Nothing
     // runs unless SYNCPAWS_SELFTEST names at least one query.
@@ -211,52 +233,206 @@ export class AppController {
     // Start priority contacts background notification monitor
     this.startPriorityWatcher()
 
+    // Everything the user can see or touch is live from this point on.
+    this.log.info('started')
+
+    // …and the one slow part, off the critical path.
+    void this.initAiSubsystem()
+
     if (is.dev) {
       setTimeout(() => this.openPopup(undefined, true), 300)
     }
+  }
 
-    this.log.info('started')
+  /**
+   * Bring up the AI subsystem: the sql.js-backed conversation store, the
+   * credential vault, the provider registry and the session host.
+   *
+   * Deliberately *not* awaited by {@link start}, and that separation is the point.
+   * Opening the store means compiling sql.js's wasm module and reading the
+   * database off disk — by a wide margin the slowest thing this app does at
+   * launch. Nothing the user meets first needs any of it: the tray, the global
+   * shortcut, the clipboard watcher and every search channel read state the
+   * controller already holds. Awaiting this inside `start()` put the tray icon,
+   * the keyboard shortcut and the entire IPC contract behind a database the
+   * search shell never touches, so a launch looked hung for as long as sql.js
+   * took to come up.
+   *
+   * The AI IPC channels are registered here rather than alongside the rest
+   * because they are the one part of the contract that genuinely cannot answer
+   * before this resolves.
+   */
+  private async initAiSubsystem(): Promise<void> {
+    try {
+      this.conversationStore = await ConversationStore.create()
+    } catch (err) {
+      // Without the store there is no AI workspace at all — no conversations, no
+      // memory, no credentials. Leave the channels unregistered: a channel that
+      // exists but rejects on every call is worse to debug than one that is
+      // honestly absent.
+      this.log.error(
+        'Could not open the AI database — the AI workspace will be unavailable',
+        String(err)
+      )
+      return
+    }
+
+    try {
+      this.credentialManager = new CredentialManager(this.conversationStore)
+      this.aiSessionHost = new AiSessionHost(logger)
+
+      /**
+       * Refresh everything that depends on a provider's session being live.
+       *
+       * Returns the refreshed statuses so each caller can decide what to do about
+       * them; it deliberately does *not* put anything on screen itself.
+       */
+      const refreshProvider = async (providerId: string): Promise<void> => {
+        try {
+          const provider = this.providerRegistry.get(providerId)
+          if (provider) {
+            await provider.connect({ interactive: false })
+          }
+          this.conversationStore.recordProviderConnection(providerId)
+          const statuses = await this.providerRegistry.getAllStatuses()
+          this.send(Events.AiProvidersChanged as any, statuses as any, this.statusTargets())
+        } catch (err) {
+          logger.warn(`Failed to refresh provider on connect: ${String(err)}`)
+        }
+      }
+
+      // Two different events used to share one handler, and both of them stole
+      // focus. They are not the same event.
+      //
+      // This one follows a sign-in the user just started *inside SyncPaws* — they
+      // clicked "Sign in", a window opened, they typed a password. Meeting them
+      // with the workspace is the obvious next thing, so it is the one of the two
+      // that may raise the popup.
+      const onUserSignedIn = async (providerId: string): Promise<void> => {
+        await refreshProvider(providerId)
+        this.openPopupWithAi(providerId)
+      }
+
+      // This one follows a session arriving over the local bridge — a bookmarklet
+      // or the Chrome companion extension posting cookies. Nothing about that is
+      // a request to look at SyncPaws: the extension can sync on its own schedule,
+      // and the old shared handler answered every sync by force-showing and
+      // focusing the popup, which is what made the AI workspace appear to open by
+      // itself. A session appearing in the background is worth exactly what it
+      // says — the provider is connected now — so the status refresh above is the
+      // whole response.
+      const onSessionSynced = refreshProvider
+
+      this.aiSessionHost.setOnLoginDetected(onUserSignedIn)
+
+      this.aiAuthBridge = new AiAuthBridge({
+        log: logger.scoped('ai-auth-bridge'),
+        store: this.conversationStore,
+        onProviderConnected: onSessionSynced
+      })
+      this.integrationManager = new IntegrationManager({
+        log: logger.scoped('integration-manager'),
+        directory: join(app.getPath('userData'), 'integrations')
+      })
+      this.providerRegistry.init({
+        host: this.aiSessionHost,
+        credentials: this.credentialManager,
+        updates: this.integrationManager
+      })
+      this.contextManager = new ContextManager(
+        this.conversationStore,
+        this.providerRegistry,
+        this.credentialManager
+      )
+
+      this.initAiIpc()
+      this.log.info('AI subsystem ready')
+    } catch (err) {
+      this.log.error(
+        'AI subsystem failed to initialise — the AI workspace will be unavailable',
+        String(err)
+      )
+    }
   }
 
   /** In-memory cache of known contacts across platforms for <5ms instant search. */
   private contactCache = new Map<string, SearchResult>()
-  private recentContactsCache: SearchResult[] = []
-  private isRefreshingRecents = false
+  /**
+   * The merged, ordered view over {@link contactCache} that the scrollable
+   * contact list is paged from.
+   *
+   * Derived rather than stored: rebuilding is a single in-memory pass, so it can
+   * follow the cache on every batch without the risk of the two disagreeing
+   * about who exists or in what order.
+   */
+  private contactIndex: ContactIndex = { contacts: [] }
+  /**
+   * The in-flight all-contacts walk, if any.
+   *
+   * Single-flight because the popup, a cold search and the idle view can all ask
+   * at once and the answer is the same walk — three parallel ones would fight
+   * over the same pages for no extra information.
+   */
+  private indexBuild: Promise<void> | null = null
+  /** Timestamps for the {@link Events.ContactsChanged} throttle. */
+  private indexPushedAt = 0
+  private indexPushTimer: NodeJS.Timeout | null = null
   private priorityWatcherTimer: NodeJS.Timeout | null = null
   private priorityKnownStates = new Map<string, { lastSubtitle: string; wasUnread: boolean }>()
   private priorityInitialized = false
+  /** True while a notification sweep is mid-flight, so ticks can't stack. */
+  private prioritySweepRunning = false
+  /**
+   * How many user-initiated sends are currently running. Background work reads
+   * this to stand down — see {@link startPriorityWatcher}.
+   */
+  private activeSends = 0
 
-  /** Create + initialise an adapter for every enabled platform (pre-warm logins). */
+  /**
+   * Bring every enabled platform's session up, so logins/QR handshakes are done
+   * before the user reaches for the shortcut.
+   *
+   * Paced rather than parallel — platforms are brought up one at a time to avoid
+   * socket/network contention during the burst of page loads. Only the *logins*
+   * are paced here; reading contacts is left to {@link refreshContactIndex},
+   * which walks all platforms' full lists at once. That split matters: this used
+   * to also scrape each platform's top 20, and once the index walk exists that
+   * scrape reads a chat list the walk is actively scrolling — caching whatever
+   * rows happened to be in the viewport at that instant.
+   */
   async warmEnabledPlatforms(): Promise<void> {
     const cfg = this.config.get()
     const enabledIds = PLATFORM_IDS.filter((id) => cfg.platforms[id].enabled)
     for (const id of enabledIds) {
       try {
-        const adapter = await this.ensureAdapter(id)
-        if (adapter) {
-          try {
-            const recents = await adapter.getRecentChats(20)
-            for (const r of recents) this.contactCache.set(`${r.platformId}:${r.chatId}`, r)
-          } catch {
-            /* best-effort warmup */
-          }
-        }
+        await this.ensureAdapter(id)
       } catch (err) {
         this.log.warn(`Warmup failed for ${id}:`, err)
       }
       // Small pause between platforms to avoid socket/network service contention on Windows
       await new Promise((resolve) => setTimeout(resolve, 350))
     }
-    // Warm up recent contacts cache immediately on startup
-    void this.refreshRecentContacts(cfg.recentContactsLimit || 12)
+    // Now that the sessions are up, build the index: it is what the popup's idle
+    // view and its instant search both read from.
+    void this.refreshContactIndex()
   }
 
   /** Background watcher for incoming messages from priority contacts. */
   private startPriorityWatcher(): void {
     if (this.priorityWatcherTimer) return
     this.priorityWatcherTimer = setInterval(() => {
-      void this.checkPriorityNotifications()
-    }, 10000)
+      // Stand down entirely while a send is in flight. The sweep is a
+      // background nicety that reads every platform's chat list; a send is the
+      // thing the user is actually watching. Letting the sweep start anyway put
+      // a full DOM scrape in front of the send's small, urgent round trips on
+      // the page's single main thread — the scrape still lost the race, but the
+      // send had to wait for it to lose.
+      if (this.prioritySweepRunning || this.activeSends > 0) return
+      this.prioritySweepRunning = true
+      void this.checkPriorityNotifications().finally(() => {
+        this.prioritySweepRunning = false
+      })
+    }, PRIORITY_SWEEP_INTERVAL_MS)
   }
 
   private async checkPriorityNotifications(): Promise<void> {
@@ -267,6 +443,10 @@ export class AppController {
     const isPriorityOnly = mode === 'priority'
     const prioritySet = new Set((cfg.priorityContacts || []).map((c) => c.toLowerCase().trim()))
     const isFirstRun = !this.priorityInitialized
+    // Collected per sweep and folded in at the end: the cache write is what makes
+    // the saved snapshot stale, and a 20-second background poll has no business
+    // scheduling one per contact read.
+    const seen: SearchResult[] = []
 
     for (const id of PLATFORM_IDS) {
       if (!cfg.platforms[id].enabled) continue
@@ -276,7 +456,7 @@ export class AppController {
       try {
         const recents = await adapter.getRecentChats(10)
         for (const r of recents) {
-          this.contactCache.set(`${r.platformId}:${r.chatId}`, r)
+          seen.push(r)
           const nameMatch = prioritySet.has(r.name.toLowerCase().trim())
           const userMatch = r.username && prioritySet.has(r.username.toLowerCase().trim())
           const shouldNotify = !isPriorityOnly || nameMatch || userMatch
@@ -318,6 +498,31 @@ export class AppController {
     }
 
     this.priorityInitialized = true
+
+    // The sweep just re-read everyone's chat list, so the index's recency
+    // ordering is now behind reality. Publishing once per sweep (rather than per
+    // contact) keeps the popup's loaded pages matching the order it will see on
+    // the next search — new messages float their sender up, as they should.
+    this.rememberContacts(seen)
+    this.rebuildContactIndex()
+    this.publishContactsChanged(false)
+  }
+
+  /**
+   * Push any pending browser-session writes to disk before the process goes away.
+   *
+   * Split out from {@link dispose} because disposal is synchronous and this is the
+   * one part of shutting down that must be allowed to complete: Chromium buffers
+   * cookie and storage writes, and a partition that is still holding a refreshed
+   * session token in memory when the app exits has effectively lost it. Quitting
+   * waits on this (bounded) rather than racing it.
+   */
+  async flushSessions(): Promise<void> {
+    try {
+      await this.aiSessionHost?.flushSessions()
+    } catch (err) {
+      this.log.warn(`could not flush AI sessions on shutdown: ${String(err)}`)
+    }
   }
 
   dispose(): void {
@@ -325,6 +530,13 @@ export class AppController {
       clearInterval(this.priorityWatcherTimer)
       this.priorityWatcherTimer = null
     }
+    if (this.indexPushTimer) {
+      clearTimeout(this.indexPushTimer)
+      this.indexPushTimer = null
+    }
+    // Last chance to persist: the debounced write may still be pending, and
+    // quitting is exactly the case the saved snapshot exists for.
+    this.contactStore.flush()
     globalShortcut.unregisterAll()
     this.mascotTracker.stop()
     this.clipboardWatcher.stop()
@@ -347,19 +559,89 @@ export class AppController {
 
   // --- search & contacts ---------------------------------------------------
 
+  /**
+   * Search across every enabled platform.
+   *
+   * Split in two by design. The popup is a keystroke-driven UI, so the *first*
+   * answer has to be immediate: anything already known locally is ranked and
+   * returned on this call (sub-millisecond — it is a pure function over an
+   * in-memory map). The slower reality — driving each platform's own search and
+   * waiting for its DOM — then runs in the background and is *pushed* to the
+   * popup as {@link Events.SearchResultsLive}.
+   *
+   * Previously this function awaited the live search behind a 1800ms ceiling
+   * before returning anything, which meant the instant cache was computed and
+   * then discarded on every keystroke: the popup showed a spinner for up to two
+   * seconds while a correct, already-in-memory answer sat unused.
+   *
+   * The inline `await` survives only for a genuinely cold cache (first search of
+   * a session), where returning nothing at all would be worse than waiting.
+   */
   async search(query: string): Promise<SearchResult[]> {
     const cfg = this.config.get()
     const hidden = cfg.hideSensitiveContacts !== false ? cfg.hiddenContacts : []
     const trimmed = query.trim()
-    if (!trimmed) return this.recentContacts(cfg.recentContactsLimit)
+    // An empty query means "the idle view", which the popup now fills by paging
+    // the contact index rather than by asking for a search. Kept as a small head
+    // of that index for the settings screens' contact pickers, which do search
+    // for an empty string when their box is cleared.
+    if (!trimmed) return this.recentContacts(EMPTY_QUERY_HEAD)
 
-    // Match instantly against memory cache for immediate <2ms feedback
+    // Match instantly against memory cache for immediate <2ms feedback.
     const cachedList = Array.from(this.contactCache.values())
-    const initialHits = cachedList.length > 0
-      ? rankSearchResults(trimmed, cachedList, cfg.contactPreferences, hidden)
-      : []
+    const instant =
+      cachedList.length > 0
+        ? rankSearchResults(trimmed, cachedList, cfg.contactPreferences, hidden)
+        : []
 
-    // Kick off live search across enabled platform adapters with a bounded timeout
+    if (instant.length > 0) {
+      void this.enrichSearch(trimmed, hidden)
+      return this.avatars.resolveResults(instant)
+    }
+
+    // Cold cache: nothing local to show, so this one query pays for the round
+    // trip rather than leaving the user staring at an empty list.
+    const live = await this.runLiveSearch(trimmed, hidden)
+    return this.avatars.resolveResults(live)
+  }
+
+  /**
+   * Run the platform searches for `query` in the background and push whatever
+   * comes back to the popup.
+   *
+   * What is pushed is the re-ranked *whole* contact cache, not just the rows the
+   * platforms returned this time. A platform search routinely omits a contact
+   * the cached answer already showed — and replacing the list wholesale would
+   * make a row disappear from under the user's cursor mid-click. The cache is a
+   * superset, so re-ranking it can only add and reorder, never remove.
+   *
+   * The payload carries the query so the renderer can drop results the user has
+   * already typed past — without it, a slow search for "ba" could overwrite the
+   * results for "basit" that the user is now looking at.
+   */
+  private async enrichSearch(trimmed: string, hidden?: string[]): Promise<void> {
+    await this.runLiveSearch(trimmed, hidden)
+
+    const cfg = this.config.get()
+    const merged = rankSearchResults(
+      trimmed,
+      Array.from(this.contactCache.values()),
+      cfg.contactPreferences,
+      hidden
+    )
+    if (merged.length === 0) return
+
+    const resolved = await this.avatars.resolveResults(merged)
+    this.send(Events.SearchResultsLive, { query: trimmed, results: resolved }, this.popupTargets())
+  }
+
+  /**
+   * Ask every enabled platform to search, bounded so one wedged platform can't
+   * hold the whole query hostage. Results also refresh the shared contact cache,
+   * which is what makes the next keystroke's instant path find them.
+   */
+  private async runLiveSearch(trimmed: string, hidden?: string[]): Promise<SearchResult[]> {
+    const cfg = this.config.get()
     const livePromise = this.collectFromEnabled((adapter) => adapter.search(trimmed))
     const liveResults = await Promise.race([
       livePromise,
@@ -369,54 +651,194 @@ export class AppController {
     for (const r of liveResults) {
       this.contactCache.set(`${r.platformId}:${r.chatId}`, r)
     }
+    this.contactStore.schedule([...this.contactCache.values()])
 
-    const combined = liveResults.length > 0 ? liveResults : initialHits
-    const ranked = rankSearchResults(trimmed, combined, cfg.contactPreferences, hidden)
-    return this.avatars.resolveResults(ranked)
+    return rankSearchResults(trimmed, liveResults, cfg.contactPreferences, hidden)
   }
 
+  /**
+   * The head of the contact index — the popup's idle view, and the shape
+   * `Invoke.RecentContacts` has always returned.
+   *
+   * Synchronous over the in-memory index, so it stays sub-millisecond; the walk
+   * that fills the index runs behind it.
+   */
   async recentContacts(limit: number): Promise<SearchResult[]> {
-    const cached = this.recentContactsCache
-    // Concurrently trigger background refresh
-    void this.refreshRecentContacts(limit)
-    // If we have cached contacts, return them instantly (<1ms)
-    if (cached.length > 0) {
-      return cached.slice(0, Math.max(1, limit))
-    }
-    return this.refreshRecentContacts(limit)
+    void this.refreshContactIndex()
+    return (await this.pageOfIndex(0, limit)).items
   }
 
-  private async refreshRecentContacts(limit: number): Promise<SearchResult[]> {
-    if (this.isRefreshingRecents && this.recentContactsCache.length > 0) {
-      return this.recentContactsCache
+  /**
+   * One page of the cross-platform contact index.
+   *
+   * The popup asks for a page at a time while the user scrolls. On a cold start
+   * the index is empty and there is nothing honest to page, so this gives the
+   * walk {@link COLD_START_BUDGET_MS} to produce something — then answers with
+   * whatever exists and lets {@link Events.ContactsChanged} fill in the rest.
+   * Waiting out a full walk instead would leave the popup blank for the length of
+   * the slowest platform's login.
+   */
+  async listContacts(req: ListContactsRequest): Promise<ContactPage> {
+    if (this.contactIndex.contacts.length === 0) {
+      await Promise.race([
+        this.refreshContactIndex(),
+        new Promise<void>((resolve) => setTimeout(resolve, COLD_START_BUDGET_MS))
+      ])
+    } else {
+      void this.refreshContactIndex()
     }
-    this.isRefreshingRecents = true
-    try {
-      const cfg = this.config.get()
-      const hidden = cfg.hideSensitiveContacts !== false ? cfg.hiddenContacts : []
-      const results = await this.collectFromEnabled((adapter) => adapter.getRecentChats(limit))
-      for (const r of results) {
-        this.contactCache.set(`${r.platformId}:${r.chatId}`, r)
-      }
-      // Merge the same person across platforms, then surface one representative
-      // (their preferred platform) per identity, most-recent first.
-      const merged = mergeContacts(results, cfg.contactPreferences, hidden)
-      const representatives = merged.map((contact) => {
-        const preferred = contact.reachableOn.find((r) => r.platformId === contact.preferredPlatform)
-        return preferred ?? contact.reachableOn[0]
+    return this.pageOfIndex(req.offset, req.limit)
+  }
+
+  /** Slice the index, resolving avatars for the slice only — never the whole list. */
+  private async pageOfIndex(offset: number, limit: number): Promise<ContactPage> {
+    const page = pageContacts(this.contactIndex, offset, limit)
+    if (page.items.length === 0) return page
+    return { ...page, items: await this.avatars.resolveResults(page.items) }
+  }
+
+  /**
+   * Ensure the index reflects every platform's full chat list.
+   *
+   * Single-flight: concurrent callers share one walk.
+   */
+  private refreshContactIndex(): Promise<void> {
+    if (this.indexBuild) return this.indexBuild
+    const build = this.runContactIndexBuild().catch((err) => {
+      // A failed walk is never fatal — the index keeps whatever it already held,
+      // which is strictly better than the popup losing the contacts it can see.
+      this.log.debug('contact index build failed (contained)', err)
+    })
+    this.indexBuild = build
+    void build.finally(() => {
+      if (this.indexBuild === build) this.indexBuild = null
+    })
+    return build
+  }
+
+  private async runContactIndexBuild(): Promise<void> {
+    // Publish what is already known before the walk begins, so a popup opened
+    // mid-build shows a partial list rather than an empty one.
+    this.rebuildContactIndex()
+    this.publishContactsChanged(false)
+
+    // Every enabled platform walks in parallel — `collectFromEnabled` runs them
+    // together and contains each one's failure, so one wedged page cannot hold
+    // the others' contacts back.
+    const found = await this.collectFromEnabled(async (adapter) => {
+      if (!adapter.getAllContacts) return []
+      return adapter.getAllContacts({
+        max: ALL_CONTACTS_MAX,
+        onBatch: (batch) => this.absorbContacts(batch)
       })
-      const top = representatives
-        .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
-        .slice(0, Math.max(1, limit))
-      // Resolve avatars only on the final, sliced list — no wasted fetches.
-      const resolved = await this.avatars.resolveResults(top)
-      this.recentContactsCache = resolved
-      return resolved
-    } catch {
-      return this.recentContactsCache
-    } finally {
-      this.isRefreshingRecents = false
+    })
+    this.absorbContacts(found)
+
+    this.rebuildContactIndex()
+    this.publishContactsChanged(true)
+  }
+
+  /**
+   * Record rows in the shared contact cache and mark the saved snapshot stale.
+   *
+   * Every writer of {@link contactCache} goes through here so the persisted copy
+   * can never drift from the in-memory one — the whole point of saving it is that
+   * the next launch starts from the state this one ended in.
+   */
+  private rememberContacts(rows: readonly SearchResult[]): void {
+    if (rows.length === 0) return
+    for (const row of rows) this.contactCache.set(`${row.platformId}:${row.chatId}`, row)
+    this.contactStore.schedule([...this.contactCache.values()])
+  }
+
+  /** Seed the cache from the previous session's saved snapshot. */
+  private seedContactsFromDisk(): void {
+    const cfg = this.config.get()
+    for (const row of this.contactStore.load()) {
+      // The snapshot outlives a settings change: a platform the user has since
+      // turned off must not reappear in the popup just because it was connected
+      // the last time the app ran.
+      if (!cfg.platforms[row.platformId]?.enabled) continue
+      this.contactCache.set(`${row.platformId}:${row.chatId}`, row)
     }
+    this.rebuildContactIndex()
+  }
+
+  /**
+   * Drop one platform's contacts — used when it is disconnected or its session
+   * is cleared.
+   *
+   * Without this, logging out of WhatsApp would leave its people in the popup
+   * (and, now, in the saved snapshot) offering sends that can only fail.
+   */
+  private forgetPlatformContacts(id: PlatformId): void {
+    let removed = false
+    for (const key of [...this.contactCache.keys()]) {
+      if (key.startsWith(`${id}:`)) {
+        this.contactCache.delete(key)
+        removed = true
+      }
+    }
+    if (!removed) return
+    this.rebuildContactIndex()
+    // Publish even with an empty index: whatever the popup has loaded is now
+    // wrong, and it can only learn that from this event.
+    this.contactStore.schedule([...this.contactCache.values()])
+    this.publishContactsChanged(false)
+  }
+
+  /** Fold newly-read rows into the shared cache and re-publish the index. */
+  private absorbContacts(rows: readonly SearchResult[]): void {
+    if (rows.length === 0) return
+    this.rememberContacts(rows)
+    this.rebuildContactIndex()
+    this.publishContactsChanged(false)
+  }
+
+  /** Re-derive the ordered index from the cache, applying the user's preferences. */
+  private rebuildContactIndex(): void {
+    const cfg = this.config.get()
+    this.contactIndex = buildContactIndex(Array.from(this.contactCache.values()), {
+      preferences: cfg.contactPreferences,
+      hiddenContacts: cfg.hiddenContacts,
+      hideSensitive: cfg.hideSensitiveContacts !== false
+    })
+  }
+
+  /**
+   * Tell the popup the index moved, at most once per
+   * {@link CONTACTS_PUSH_INTERVAL_MS}.
+   *
+   * Throttled rather than debounced, with a trailing push guaranteed: a walk
+   * emits a batch every settle period and one push per batch would mean dozens of
+   * re-reads, but dropping the last one would leave the list visibly short of
+   * what the index actually holds. The final `complete` push always goes out
+   * immediately — it is the signal the UI is waiting for.
+   */
+  private publishContactsChanged(complete: boolean): void {
+    const now = Date.now()
+    const since = now - this.indexPushedAt
+
+    if (!complete && since < CONTACTS_PUSH_INTERVAL_MS) {
+      if (!this.indexPushTimer) {
+        this.indexPushTimer = setTimeout(() => {
+          this.indexPushTimer = null
+          this.publishContactsChanged(false)
+        }, CONTACTS_PUSH_INTERVAL_MS - since)
+      }
+      return
+    }
+
+    if (this.indexPushTimer) {
+      clearTimeout(this.indexPushTimer)
+      this.indexPushTimer = null
+    }
+    this.indexPushedAt = now
+    this.send(
+      Events.ContactsChanged,
+      { total: this.contactIndex.contacts.length, complete },
+      this.popupTargets()
+    )
   }
 
   /** In-memory message cache for instant Mini-Chat rendering. */
@@ -491,15 +913,25 @@ export class AppController {
 
   async sendClipboard(req: SendClipboardRequest): Promise<SendResult[]> {
     const results: SendResult[] = []
-    // Read the clipboard image once, up front: the user may copy something else
-    // mid-fan-out, and every target of one send should get the same picture.
-    const image = this.getClipboardImage() ?? undefined
+    // The popup's own copy of the image wins over what is on the clipboard now.
+    // It is showing the user a thumbnail, so those are the bytes the user believes
+    // they are sending — and re-reading the OS clipboard made the send a race
+    // against whatever was copied since, which is how an image that was visibly
+    // staged arrived with nothing to attach. The read is only the fallback, for a
+    // caller with no image in hand; it is still done once, up front, so every
+    // target of one fan-out gets the same picture.
+    const image = req.image ?? this.getClipboardImage() ?? undefined
     // Sequential: the OS clipboard and the on-screen view are shared resources,
     // so fanning out in parallel would race them. One target at a time.
     // We deliberately do NOT hide the popup here — the renderer keeps focus so
     // it can show per-target success/failure, then dismisses itself on success.
-    for (const target of req.targets) {
-      results.push(await this.sendToOne(target, image))
+    this.activeSends++
+    try {
+      for (const target of req.targets) {
+        results.push(await this.sendToOne(target, image))
+      }
+    } finally {
+      this.activeSends--
     }
     return results
   }
@@ -534,8 +966,13 @@ export class AppController {
     const text = req.text.trim()
     if (!text) return req.targets.map((target) => ({ target, ok: false, error: 'Empty message' }))
     const results: SendResult[] = []
-    for (const target of req.targets) {
-      results.push(await this.sendTextToOne(target, text))
+    this.activeSends++
+    try {
+      for (const target of req.targets) {
+        results.push(await this.sendTextToOne(target, text))
+      }
+    } finally {
+      this.activeSends--
     }
     return results
   }
@@ -561,8 +998,13 @@ export class AppController {
   async sendVoiceNote(req: SendVoiceNoteRequest): Promise<SendResult[]> {
     if (!req.dataUrl) return req.targets.map((target) => ({ target, ok: false, error: 'Empty voice note' }))
     const results: SendResult[] = []
-    for (const target of req.targets) {
-      results.push(await this.sendVoiceNoteToOne(target, req.dataUrl, req.duration))
+    this.activeSends++
+    try {
+      for (const target of req.targets) {
+        results.push(await this.sendVoiceNoteToOne(target, req.dataUrl, req.duration))
+      }
+    } finally {
+      this.activeSends--
     }
     return results
   }
@@ -603,6 +1045,64 @@ export class AppController {
     return this.clipboardWatcher.getCurrentImage()
   }
 
+  /**
+   * Open the OS file chooser and read the chosen file for attachment.
+   *
+   * The popup window is passed as the dialog's parent so the chooser is modal to
+   * the window it was opened from, rather than appearing behind it — and the popup
+   * is held open for the duration, because a window that hides on blur would
+   * otherwise dismiss itself the moment the chooser took activation, taking the
+   * draft and the selection with it.
+   */
+  pickMedia(): Promise<PickMediaResponse> {
+    return this.popup.keepOpenWhile(() => pickMedia(this.popup.browserWindow))
+  }
+
+  /**
+   * Send one picked file to every chosen target.
+   *
+   * Sequential for the same reason the other fan-outs are: the on-screen views
+   * are shared resources and one target at a time is what keeps each send's
+   * composer, preview and submit from interleaving with the next.
+   */
+  async sendMedia(req: SendMediaRequest): Promise<SendResult[]> {
+    const { media } = req
+    if (!media?.dataUrl) {
+      return req.targets.map((target) => ({ target, ok: false, error: 'No file to send' }))
+    }
+    const results: SendResult[] = []
+    this.activeSends++
+    try {
+      for (const target of req.targets) {
+        results.push(await this.sendMediaToOne(target, media))
+      }
+    } finally {
+      this.activeSends--
+    }
+    return results
+  }
+
+  private async sendMediaToOne(target: SendTarget, media: OutgoingMedia): Promise<SendResult> {
+    const adapter = await this.ensureAdapter(target.platformId)
+    if (!adapter) return { target, ok: false, error: 'Platform not connected' }
+    if (!adapter.sendMedia) {
+      return {
+        target,
+        ok: false,
+        error: `${adapter.meta.displayName} cannot receive attachments yet`
+      }
+    }
+    try {
+      await adapter.sendMedia(target.chatId, media)
+      this.history.record(target.platformId, target.name, media.kind === 'image' ? 'image' : media.kind === 'video' ? 'video' : 'file')
+      this.config.setContactPreference(identityKey(target.name), target.platformId)
+      return { target, ok: true }
+    } catch (err) {
+      this.log.warn(`media send to ${target.platformId} failed`, err)
+      return { target, ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
   // --- platform lifecycle --------------------------------------------------
 
   platformMeta(): PlatformMeta[] {
@@ -641,10 +1141,11 @@ export class AppController {
   async clearPlatformSession(id: PlatformId): Promise<void> {
     const meta = PLATFORM_META[id]
     this.teardownAdapter(id)
+    this.forgetPlatformContacts(id)
     const partition = session.fromPartition(meta.sessionPartition)
     await partition.clearStorageData()
     this.log.info(`Cleared session data for ${id}`)
-    
+
     if (this.config.get().platforms[id].enabled) {
       this.updateStatus(id, { connection: 'connecting', message: 'Reconnecting...' })
       await this.ensureAdapter(id)
@@ -654,6 +1155,7 @@ export class AppController {
   async disconnectPlatform(id: PlatformId): Promise<void> {
     this.config.setPlatformEnabled(id, false)
     this.teardownAdapter(id)
+    this.forgetPlatformContacts(id)
     this.updateStatus(id, { connection: 'disconnected', enabled: false, message: undefined })
     this.tray.refreshMenu(this.config.get())
   }
@@ -838,10 +1340,29 @@ export class AppController {
     return settled.flat()
   }
 
-  /** Lazily create + initialise an adapter (and its isolated view). */
+  /**
+   * Lazily create + initialise an adapter (and its isolated view).
+   *
+   * Single-flight per platform. Startup has several callers that all want every
+   * enabled adapter at once — the login warm-up, the contact-index walk, the
+   * priority sweep's first tick — and without this each would pass the `existing`
+   * check before any of them had stored anything, so two would build an adapter
+   * for the same platform and one would be orphaned, still polling login and
+   * still attached to the shared view.
+   */
   private async ensureAdapter(id: PlatformId): Promise<PlatformAdapter | null> {
     const existing = this.adapters.get(id)
     if (existing) return existing
+    const inFlight = this.adapterBuilds.get(id)
+    if (inFlight) return inFlight
+    const build = this.createAdapterFor(id).finally(() => {
+      if (this.adapterBuilds.get(id) === build) this.adapterBuilds.delete(id)
+    })
+    this.adapterBuilds.set(id, build)
+    return build
+  }
+
+  private async createAdapterFor(id: PlatformId): Promise<PlatformAdapter | null> {
     if (!this.config.get().platforms[id].enabled) return null
 
     const meta = PLATFORM_META[id]
@@ -852,8 +1373,16 @@ export class AppController {
       await adapter.initialize(surface, this.contextFor(id))
     } catch (err) {
       this.log.warn(`failed to initialise ${id}`, err)
-      this.adapters.delete(id)
+      if (this.adapters.get(id) === adapter) this.adapters.delete(id)
       this.updateStatus(id, { connection: 'disconnected', message: 'Could not connect' })
+      return null
+    }
+    // A teardown (disconnect / reconnect / session clear) can land while
+    // `initialize` is awaiting, which removes this adapter from the map. Its view
+    // is already gone, so handing it to the caller — or leaving it in the map for
+    // the next caller to reuse — would be a live object driving a dead view.
+    if (this.adapters.get(id) !== adapter) {
+      adapter.dispose()
       return null
     }
     return adapter
@@ -911,13 +1440,26 @@ export class AppController {
       const now = next.platforms[id].enabled
       if (was === now) continue
       if (now) void this.ensureAdapter(id)
-      else this.teardownAdapter(id)
+      else {
+        this.teardownAdapter(id)
+        // Turning a platform off is a statement about which contacts the popup
+        // should be offering — its rows go with it.
+        this.forgetPlatformContacts(id)
+      }
       this.updateStatus(id, { enabled: now, connection: now ? 'connecting' : 'disconnected' })
     }
 
     this.tray.refreshMenu(next)
   }
 
+  /**
+   * Register the AI half of the IPC contract.
+   *
+   * Called by {@link initAiSubsystem} once the fields it closes over are real —
+   * the deps below are captured by value at registration, so calling this any
+   * earlier would freeze `undefined` into every handler. The non-AI channels are
+   * registered separately, from `registerIpcHandlers`.
+   */
   initAiIpc(): void {
     registerAiIpc({
       store: this.conversationStore,

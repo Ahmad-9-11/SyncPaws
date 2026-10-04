@@ -229,25 +229,87 @@ function handoffFraming(pkg: ContextPackage): string {
 }
 
 /**
- * The full context block handed to a **web-session** provider as the first
- * message of a handoff, in the provider's own chat UI.
+ * Condense an assistant or user message into a high-density takeaway.
+ * Drops massive code dumps and conversational filler while retaining key conclusions.
  */
-export function renderContextPackage(pkg: ContextPackage): string {
-  const parts: string[] = [handoffFraming(pkg), '', renderStructuredContext(pkg)]
+export function condenseMessage(content: string, maxLen = 220): string {
+  if (!content) return ''
+  // If content contains code blocks, summarize code lines
+  let text = content.replace(/```[\s\S]*?```/g, (match) => {
+    const lines = match.split('\n').filter(Boolean)
+    const lang = lines[0]?.replace('```', '').trim() || 'code'
+    return `[${lang} snippet (${lines.length} lines)]`
+  })
+  // Collapse whitespace
+  text = text.replace(/\s+/g, ' ').trim()
+  if (text.length <= maxLen) return text
+  return text.slice(0, maxLen).trim() + '…'
+}
 
-  if (pkg.recentMessages.length > 0) {
-    parts.push('', 'RECENT CONVERSATION:')
-    for (const message of pkg.recentMessages) {
-      parts.push(`${speakerLabel(message)}: ${message.content}`)
+/**
+ * Builds a compressed, token-efficient Context Capsule for model handoffs.
+ * Compresses thousands of tokens of raw transcript into a dense ~100-token briefing.
+ */
+export function renderCompressedCapsule(pkg: ContextPackage): string {
+  const target = providerPresentation(pkg.targetProviderId).displayName
+  const prev = pkg.previousProviderId
+    ? providerPresentation(pkg.previousProviderId).displayName
+    : 'previous AI'
+
+  const lines: string[] = [
+    `[SyncPaws Context Capsule • Continuing with ${target} from ${prev}]`,
+    `You are ${target}. Continue this ongoing discussion naturally without reciting this capsule.`
+  ]
+
+  if (pkg.currentObjective || pkg.currentTask) {
+    const goal = [pkg.currentObjective, pkg.currentTask].filter(Boolean).join(' — ')
+    lines.push(`• Objective: ${goal}`)
+  }
+
+  // Key decisions or facts (max 4 bullets)
+  const decisions = [...pkg.importantDecisions, ...pkg.longTermMemory].slice(0, 4)
+  if (decisions.length > 0) {
+    lines.push(`• Established facts & decisions: ${decisions.join('; ')}`)
+  }
+
+  // Prior summary if available
+  if (pkg.summaries.length > 0) {
+    lines.push(`• Prior summary: ${pkg.summaries[pkg.summaries.length - 1]}`)
+  } else if (pkg.recentMessages.length > 1) {
+    // Generate high-level progression from recent user turns
+    const userQueries = pkg.recentMessages
+      .filter((m) => m.role === 'user')
+      .map((m) => condenseMessage(m.content, 90))
+      .slice(-3)
+    if (userQueries.length > 0) {
+      lines.push(`• Recent topics discussed: ${userQueries.join(' → ')}`)
     }
   }
 
-  parts.push('', '=== END SYNC PAWS CONTEXT ===', '', pkg.userMessage)
-  return parts.join('\n')
+  // Last assistant takeaway (crucial so the next AI knows the immediate answer given)
+  const lastAssistant = [...pkg.recentMessages].reverse().find((m) => m.role === 'assistant')
+  if (lastAssistant) {
+    const snippet = condenseMessage(lastAssistant.content, 260)
+    lines.push(`• Previous ${prev} takeaway: ${snippet}`)
+  }
+
+  lines.push('[End of Capsule]', '', pkg.userMessage)
+  return lines.join('\n')
+}
+
+/**
+ * The full context block handed to a **web-session** provider on a handoff,
+ * formatted as a token-saving compressed capsule.
+ */
+export function renderContextPackage(pkg: ContextPackage): string {
+  if (pkg.isHandoff) {
+    return renderCompressedCapsule(pkg)
+  }
+  return pkg.userMessage
 }
 
 /** How a prior turn is attributed inside a rendered transcript. */
-function speakerLabel(message: AiChatMessage): string {
+export function speakerLabel(message: AiChatMessage): string {
   if (message.role === 'user') return 'User'
   if (message.role === 'system') return 'System'
   return message.providerId

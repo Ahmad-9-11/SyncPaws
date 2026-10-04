@@ -26,7 +26,52 @@ export class PopupWindow {
   private readonly window: BrowserWindow
   private lastAnchor: Anchor | null = null
   private customPosition: { x: number; y: number } | null = null
-  private suppressBlurHide = false
+  /**
+   * How many reasons the popup currently has to ignore a blur.
+   *
+   * A count rather than a flag because the reasons overlap: the grace period
+   * after showing, the forced bring-to-front, and the OS file chooser (see
+   * {@link keepOpenWhile}) can all be active at once, and whichever of them
+   * finished first would otherwise cancel the others. With a flag, opening the
+   * chooser during the show grace period would leave the popup hiding itself
+   * mid-choice — and the staged file would go with it.
+   */
+  private blurHideHolds = 0
+
+  /**
+   * The underlying window, for callers that need to *parent* something to it —
+   * notably the attach-file chooser, which should be modal to the popup it was
+   * opened from rather than appearing behind an always-on-top window.
+   */
+  get browserWindow(): BrowserWindow {
+    return this.window
+  }
+
+  /**
+   * Run `work` with the popup pinned open, however long it takes.
+   *
+   * Exists for one interaction: the OS file chooser. A native modal is a separate
+   * window that can take activation with it, and the popup's whole design is to
+   * vanish on blur — which would fire *while the user is still choosing a file*,
+   * taking the composer, the draft and the selection with it. Whatever `work`
+   * resolves to is passed through unchanged.
+   */
+  async keepOpenWhile<T>(work: () => Promise<T>): Promise<T> {
+    this.holdBlurHide()
+    try {
+      return await work()
+    } finally {
+      this.releaseBlurHide()
+    }
+  }
+
+  private holdBlurHide(): void {
+    this.blurHideHolds++
+  }
+
+  private releaseBlurHide(): void {
+    this.blurHideHolds = Math.max(0, this.blurHideHolds - 1)
+  }
 
   constructor(onBlurHide: () => void) {
     this.window = new BrowserWindow({
@@ -60,7 +105,7 @@ export class PopupWindow {
     // Vanish on blur — the popup is ephemeral by design. Ignored while devtools
     // are open so it can be inspected during development.
     this.window.on('blur', () => {
-      if (this.suppressBlurHide) return
+      if (this.blurHideHolds > 0) return
       if (!this.window.webContents.isDevToolsOpened()) onBlurHide()
     })
 
@@ -83,10 +128,8 @@ export class PopupWindow {
     }
     this.reposition()
     if (gracePeriodMs > 0) {
-      this.suppressBlurHide = true
-      setTimeout(() => {
-        this.suppressBlurHide = false
-      }, gracePeriodMs)
+      this.holdBlurHide()
+      setTimeout(() => this.releaseBlurHide(), gracePeriodMs)
     }
     this.window.show()
     this.window.focus()
@@ -94,7 +137,7 @@ export class PopupWindow {
 
   /** Force popup to front and prevent blur dismissal briefly so it reliably surfaces over external windows. */
   forceShowAndFocus(): void {
-    this.suppressBlurHide = true
+    this.holdBlurHide()
     this.reposition()
     this.window.show()
     this.window.setAlwaysOnTop(true, 'screen-saver')
@@ -104,9 +147,7 @@ export class PopupWindow {
         this.window.setAlwaysOnTop(true, 'floating')
       }
     }, 400)
-    setTimeout(() => {
-      this.suppressBlurHide = false
-    }, 3000)
+    setTimeout(() => this.releaseBlurHide(), 3000)
   }
 
   hide(): void {

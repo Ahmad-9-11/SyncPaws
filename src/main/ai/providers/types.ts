@@ -65,11 +65,21 @@ export interface ProviderSendRequest {
   signal?: AbortSignal
 }
 
+/** A file a provider offered alongside its reply, as the provider's page reports it. */
+export interface ProviderFile {
+  name: string
+  /** Lowercase extension without the dot, when known. */
+  ext?: string | null
+  /** Page URL, or `sp:control:<n>` for a download control that is not a link. */
+  url: string
+}
+
 /** Incremental output from a streaming turn. */
 export type ProviderStreamEvent =
   | { type: 'delta'; text: string }
   | { type: 'model'; modelId: string }
   | { type: 'conversation'; externalConversationId: string }
+  | { type: 'files'; files: ProviderFile[] }
   | { type: 'done'; content: string }
 
 /** The completed turn. */
@@ -79,7 +89,30 @@ export interface ProviderSendResult {
   modelId?: string | null
   /** The provider's thread id, so the next turn can resume it. */
   externalConversationId?: string | null
+  /** Files the turn offered for download, when it offered any. */
+  files?: ProviderFile[]
   usage?: { inputTokens: number; outputTokens: number } | null
+}
+
+/**
+ * The outcome of resolving a file a provider offered.
+ *
+ * `dataUrl` and `clicked` are the two successes: the first is bytes we can save
+ * ourselves, the second means the provider's own download flow took over.
+ */
+export interface ProviderFileResult {
+  ok: boolean
+  /** The file's bytes, when the provider's page could reach them itself. */
+  dataUrl?: string
+  /** The type the page reported for those bytes. */
+  type?: string
+  /** True when the provider's own download control was pressed instead. */
+  clicked?: boolean
+  /**
+   * `gone` — the attachment is no longer in the page, so its bytes cannot be
+   * reached again. `failed` — it is there but produced nothing.
+   */
+  reason?: 'gone' | 'failed'
 }
 
 /** Options for {@link AIProvider.connect}. */
@@ -126,12 +159,20 @@ export interface AIProvider {
 
   /** Begin a fresh provider-side thread, returning its id when there is one. */
   createConversation(): Promise<string | null>
-
   /** Resume a provider-side thread by its id. */
   loadConversation(externalConversationId: string): Promise<void>
 
   /** One complete turn. Adapters without streaming implement only this. */
   sendMessage(req: ProviderSendRequest): Promise<ProviderSendResult>
+
+  /**
+   * Resolve a file a reply offered for download, from the handle it carried.
+   *
+   * Optional because only a transport that owns a live page can do it: a file
+   * handle is meaningful only to the session that produced it, and an API
+   * transport with no page of its own has nothing to resolve against.
+   */
+  downloadFile?(handle: string): Promise<ProviderFileResult>
 
   /**
    * One turn, streamed. Adapters that cannot stream may fall back to yielding a
@@ -190,6 +231,19 @@ export interface ProviderDefinition {
     generating: string[]
     /** The stop-generation control, when the provider offers one. */
     stopButton: string[]
+    /**
+     * Markup rendered *inside a turn* only once that turn has finished streaming
+     * — the copy / regenerate / thumbs action row each of these front-ends
+     * attaches to a completed answer.
+     *
+     * Read as a positive confirmation that the answer is whole, and deliberately
+     * an *accelerator* rather than a gate: the caller settles quickly when it is
+     * present and patiently when it is not. A stale entry against a redesigned
+     * page therefore costs a few seconds of patience and never a truncated reply
+     * — which is the only sane way round for a selector nobody can test until a
+     * user hits it.
+     */
+    turnComplete?: string[]
     /** Rate-limit / quota notices the provider renders in-page. */
     rateLimited: string[]
   }

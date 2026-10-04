@@ -5,9 +5,9 @@
  * syntax-highlighted code blocks with copy action, and timestamps.
  */
 import { useState, useMemo, memo } from 'react'
-import type { AiMessage } from '@shared/types'
+import type { AiAttachment, AiMessage } from '@shared/types'
 import { formatTime } from '../../shared/format'
-import { CopyIcon, CheckIcon } from '../../shared/icons'
+import { CopyIcon, CheckIcon, FileIcon, DownloadIcon, LoaderIcon } from '../../shared/icons'
 
 const PROVIDER_INFO: Record<string, { name: string; color: string }> = {
   chatgpt: { name: 'ChatGPT', color: '#10a37f' },
@@ -104,6 +104,19 @@ export const AiBubble = memo(function AiBubble({
           )}
         </div>
 
+        {/* Files the turn offered */}
+        {!isUser && message.attachments && message.attachments.length > 0 && (
+          <div className="mt-2 flex flex-col gap-1.5">
+            {message.attachments.map((file, index) => (
+              <AttachmentChip
+                key={`${file.url}-${index}`}
+                providerId={message.providerId ?? ''}
+                attachment={file}
+              />
+            ))}
+          </div>
+        )}
+
         {/* User Timestamp */}
         {isUser && timeDisplay && (
           <div className="mt-1 flex justify-end text-[10px] text-white/70 select-none">
@@ -128,23 +141,129 @@ export const AiBubble = memo(function AiBubble({
 })
 
 /**
+ * One file an AI reply offered, with the action that saves it.
+ *
+ * The chip states what it is doing at every step — idle, saving, saved, failed —
+ * because the alternative is a button that looks like it did nothing. A failure
+ * shows the reason the main process gave rather than a generic error: "ask for
+ * it again" is actionable, "download failed" is not.
+ */
+function AttachmentChip({
+  providerId,
+  attachment
+}: {
+  providerId: string
+  attachment: AiAttachment
+}): JSX.Element {
+  const [state, setState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle')
+  const [detail, setDetail] = useState('')
+
+  const handleDownload = async (): Promise<void> => {
+    if (state === 'saving') return
+    setState('saving')
+    setDetail('')
+    try {
+      const result = await window.syncpaws.ai.downloadFile({
+        providerId,
+        url: attachment.url,
+        name: attachment.name
+      })
+      if (result.ok) {
+        setState('saved')
+        // The provider's own save flow owns the destination, so there is no path
+        // to show — saying so is better than inventing one.
+        setDetail(result.viaProvider ? 'Saved via the AI' : 'Saved to Downloads')
+      } else {
+        setState('failed')
+        setDetail(result.error || 'Could not save that file.')
+      }
+    } catch {
+      setState('failed')
+      setDetail('Could not save that file.')
+    }
+  }
+
+  const failed = state === 'failed'
+
+  return (
+    <div
+      className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-micro ${
+        failed ? 'border-[#ff453a]/40 bg-[#ff453a]/5' : 'border-line/60 bg-surface-2'
+      }`}
+    >
+      <FileIcon size={14} className={failed ? 'text-[#ff453a] shrink-0' : 'text-accent shrink-0'} />
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-medium text-fg" title={attachment.name}>
+          {attachment.name}
+        </div>
+        {detail && (
+          <div className={`truncate ${failed ? 'text-[#ff453a]' : 'text-fg-subtle'}`}>{detail}</div>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={() => void handleDownload()}
+        disabled={state === 'saving'}
+        title={`Download ${attachment.name}`}
+        aria-label={`Download ${attachment.name}`}
+        className={`flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 transition-colors ${
+          failed
+            ? 'text-[#ff453a] hover:bg-[#ff453a]/10'
+            : 'text-fg-muted hover:bg-surface-3 hover:text-fg'
+        }`}
+      >
+        {state === 'saving' ? (
+          <LoaderIcon size={13} className="animate-spin" />
+        ) : (
+          <DownloadIcon size={13} />
+        )}
+        <span>{failed ? 'Retry' : 'Download'}</span>
+      </button>
+    </div>
+  )
+}
+
+/**
  * Lightweight Markdown Parser and Renderer for code blocks, bold, lists, and links.
  */
+/**
+ * Split a reply into prose and fenced code.
+ *
+ * The info string is read as everything up to the newline rather than a
+ * conservative `[a-zA-Z0-9_-]` set, because the languages people actually get
+ * back include `c++`, `objective-c` and `shell` — each of which the old pattern
+ * silently refused, dropping that block back to prose with its backticks showing.
+ *
+ * The closing fence is optional so a block that is still arriving renders as a
+ * box from the moment it opens. Requiring it meant a streaming answer showed raw
+ * backticks and code as plain text, then snapped the lot into a box at the end.
+ */
+const CODE_FENCE = /```([^\n`]*)\r?\n([\s\S]*?)(?:```|$)/g
+
 function MarkdownRenderer({ content, isUser }: { content: string; isUser: boolean }): JSX.Element {
   const blocks = useMemo(() => {
     if (!content) return []
 
-    // Split code blocks ```lang ... ```
-    const codeBlockRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g
-    const result: Array<{ type: 'code' | 'text'; lang?: string; text: string }> = []
+    const result: Array<{ type: 'code' | 'text'; lang?: string; text: string; open?: boolean }> = []
     let lastIndex = 0
     let match: RegExpExecArray | null
 
-    while ((match = codeBlockRegex.exec(content)) !== null) {
+    CODE_FENCE.lastIndex = 0
+    while ((match = CODE_FENCE.exec(content)) !== null) {
+      // A zero-width match would spin this loop forever; the body group is lazy
+      // so it can be empty, but the fence itself always consumes at least three
+      // characters — this guards the case where it somehow does not.
+      if (match[0].length === 0) break
+
       if (match.index > lastIndex) {
         result.push({ type: 'text', text: content.slice(lastIndex, match.index) })
       }
-      result.push({ type: 'code', lang: match[1] || 'text', text: match[2] })
+      result.push({
+        type: 'code',
+        lang: match[1] || 'text',
+        text: match[2],
+        open: !match[0].endsWith('```')
+      })
       lastIndex = match.index + match[0].length
     }
 
@@ -159,7 +278,7 @@ function MarkdownRenderer({ content, isUser }: { content: string; isUser: boolea
     <div className="space-y-2">
       {blocks.map((block, idx) => {
         if (block.type === 'code') {
-          return <CodeBlock key={idx} lang={block.lang} code={block.text} />
+          return <CodeBlock key={idx} lang={block.lang} code={block.text} open={block.open} />
         }
         return <FormattedText key={idx} text={block.text} isUser={isUser} />
       })}
@@ -167,7 +286,23 @@ function MarkdownRenderer({ content, isUser }: { content: string; isUser: boolea
   )
 }
 
-function CodeBlock({ lang, code }: { lang?: string; code: string }): JSX.Element {
+/**
+ * One fenced block, in its own scrollable box with a copy action.
+ *
+ * `open` means the closing fence has not arrived yet — the model is still writing
+ * this block. It only changes the header, which shows a pulsing dot so a box that
+ * is filling in reads as "still arriving" rather than as a finished, oddly short
+ * answer.
+ */
+function CodeBlock({
+  lang,
+  code,
+  open
+}: {
+  lang?: string
+  code: string
+  open?: boolean
+}): JSX.Element {
   const [copied, setCopied] = useState(false)
 
   const handleCopy = (): void => {
@@ -179,7 +314,15 @@ function CodeBlock({ lang, code }: { lang?: string; code: string }): JSX.Element
   return (
     <div className="my-2 overflow-hidden rounded-lg bg-surface-2 text-fg border border-line/60">
       <div className="flex items-center justify-between bg-surface-3 px-3 py-1 text-micro font-mono text-fg-subtle border-b border-line/40">
-        <span>{lang || 'code'}</span>
+        <span className="flex items-center gap-1.5">
+          <span>{lang || 'code'}</span>
+          {open && (
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-accent animate-pulse"
+              title="Still writing…"
+            />
+          )}
+        </span>
         <button
           type="button"
           onClick={handleCopy}
@@ -199,7 +342,7 @@ function CodeBlock({ lang, code }: { lang?: string; code: string }): JSX.Element
         </button>
       </div>
       <pre className="sp-scroll overflow-x-auto p-3 font-mono text-[11.5px] leading-relaxed select-text">
-        <code>{code.trim()}</code>
+        <code>{open ? code.replace(/\s+$/, '') : code.trim()}</code>
       </pre>
     </div>
   )

@@ -26,8 +26,19 @@
  * than crashing, so a stale selector is a contained, one-file fix.
  */
 import { PLATFORM_META } from '@shared/defaults'
-import type { ChatMessage, ClipboardImage, SearchResult } from '@shared/types'
-import { BasePlatformAdapter, type LoginState } from './base-platform'
+import { stripUnreadBadge } from '@shared/contact-index'
+import { parseChatListTime, resolveChatListTimes } from '@shared/recency'
+import type { ChatMessage, ClipboardImage, OutgoingMedia, SearchResult } from '@shared/types'
+import {
+  ALL_CONTACTS_MAX,
+  ALL_CONTACTS_TIMEOUT_MS,
+  CHAT_WALK_SETTLE_MS,
+  BasePlatformAdapter,
+  type AllContactsOptions,
+  type LoginState
+} from './base-platform'
+import { IN_PAGE_SCROLL_RESTORE, IN_PAGE_SCROLL_STEP } from './in-page-scroll'
+import { IN_PAGE_TIME } from './in-page-time'
 
 /** All WhatsApp-Web-specific selectors. Ordered arrays = fallbacks tried in turn. */
 const SEL = {
@@ -54,22 +65,41 @@ const SEL = {
     'div[data-testid="intro-title"]',
     'div[data-testid="link-device-qrcode"]'
   ],
-  /** Search input selectors (real input or contenteditable). */
+  /** Search input selectors (real input or contenteditable, strictly scoped to sidebar). */
   searchBox: [
-    'input[aria-label="Search or start a new chat"]',
-    'input[aria-label*="Search" i]',
-    'input[type="text"][aria-label*="Search" i]',
-    '[role="searchbox"]',
-    '#pane-side input[type="text"]',
+    '#side div[contenteditable="true"][role="textbox"]',
+    '#side div[contenteditable="true"][data-tab="3"]',
+    '#side div[contenteditable="true"]',
+    '#side [role="textbox"]',
+    '#side [role="searchbox"]',
     '#side input[type="text"]',
-    'input[data-tab="3"]',
-    'div[contenteditable="true"][data-tab="3"]',
-    'div[contenteditable="true"][aria-label*="Search" i]'
+    '#side input[aria-label*="Search" i]',
+    '#side input',
+    'div[data-testid="chat-list-search"] div[contenteditable="true"]',
+    'div[data-testid="chat-list-search"] input',
+    '#pane-side input[type="text"]'
   ],
   /** Rows in chat list */
-  row: '#pane-side div[role="row"], #side div[role="row"], div[role="listitem"]',
-  /** Excludes the tick/status span, which also carries a title attribute. */
-  rowTitle: 'span[title]:not([data-testid="last-msg-status"]), div[title]:not([data-testid="last-msg-status"]), span._ao3e, span.selectable-text',
+  row: '#pane-side div[role="row"], #side div[role="row"], div[role="listitem"], div[data-testid="cell-frame-container"], #pane-side div[data-testid*="cell-frame"], #pane-side div[style*="translateY"]',
+  /**
+   * Where a chat row's *name* lives, most specific first.
+   *
+   * An ordered list, not one comma-joined selector, because `querySelector` given
+   * a selector list returns the first match in **document order** — and the title
+   * container is an ancestor of the title span inside it, so the container always
+   * won. Its `textContent` includes WhatsApp's screen-reader unread badge, which
+   * is where the name "2 unread messagesAnas" came from. Read through
+   * {@link ROW_TITLE_LOOKUP}, never with a bare `querySelector`.
+   *
+   * Excludes the tick/status span, which also carries a title attribute.
+   */
+  rowTitle: [
+    '[data-testid="cell-frame-title"] span[title]',
+    '[data-testid="cell-frame-title"]',
+    'span[title]._ao3e',
+    'span[title]:not([data-testid="last-msg-status"])',
+    'div[title]:not([data-testid="last-msg-status"])'
+  ],
   unread: 'span[data-testid="unread-count"], span[data-testid="icon-unread-count"], span[aria-label*="unread message" i], span[aria-label*="unread messages" i], div[aria-label*="unread" i], [data-icon="unread-count"]',
   composer: [
     '#main footer div[contenteditable="true"][role="textbox"]',
@@ -106,12 +136,70 @@ const SEL = {
 } as const
 
 /**
+ * WhatsApp's push-to-talk control, and the button that transmits whatever it
+ * recorded.
+ *
+ * Held as expressions rather than added to {@link SEL} because the voice-note
+ * flow needs the *element* — measured, pressed, held for the length of the clip,
+ * then released — where every other use of a selector list wants a click.
+ */
+const PTT_BUTTON =
+  'pick(["footer span[data-icon=\'ptt\']", "footer button[aria-label*=\'Voice\' i]", "span[data-icon=\'ptt\']", "span[data-icon=\'microphone\']", "[data-testid=\'ptt\']"])'
+
+const PTT_SEND =
+  'pick(["span[data-icon=\'ptt-send\']", "footer [data-icon=\'ptt-send\']", "[data-testid=\'ptt-send\']", "span[data-icon=\'send\']", "button[aria-label*=\'Send\' i]"])'
+
+/**
+ * Peak sample amplitude below which a recording counts as silence.
+ *
+ * Samples are normalised floats, so this is 0.1% of full scale — far below
+ * anything a working microphone produces (room tone alone sits orders of
+ * magnitude above it) and far above the denormal noise of a genuinely empty
+ * buffer. It exists to catch a recorder that received no audio at all, not to
+ * judge whether someone spoke loudly enough.
+ */
+const SILENT_PEAK = 0.001
+
+/**
+ * Markup that exists only once WhatsApp has taken an attachment: the media
+ * editor for photos and video, the caption dialog for documents.
+ *
+ * Deliberately specific rather than "any dialog". These selectors are what turns
+ * "the file is attached and waiting to be sent" into something checkable, and a
+ * loose selector that matched a pre-existing element would do the opposite —
+ * report an attachment that never happened, then submit an empty composer and
+ * call that a send. Every one of these names an element only a pending
+ * attachment produces.
+ */
+const MEDIA_PREVIEW = [
+  'div[data-testid="media-editor"]',
+  'div[data-testid="media-caption-input-container"]',
+  'div[data-testid="media-preview"]',
+  'div[data-testid="document-preview"]',
+  'div[data-animate-media-viewer="true"]'
+] as const
+
+/**
  * WhatsApp's search results are sectioned, and the section headers are rows too.
  * Their labels are the only way to tell a name hit from a message hit — messages
  * are listed under "Messages", where the row's title is the *chat* name but the
  * match was in its content.
  */
 const MESSAGE_SECTION = 'messages'
+
+/**
+ * Where the chat list lives, outermost first. The walk measures these to find
+ * whichever node actually scrolls, so this only has to contain the right
+ * *container* — the specific scrolling child can change without touching this.
+ */
+const SCROLL_ROOTS = ['#pane-side', '#side'] as const
+
+/**
+ * Rows to read per step of a walk. Comfortably above the ~60 WhatsApp keeps
+ * mounted, so a step never has to paginate its own window; the cost of a larger
+ * number is nil, since the rows are being read anyway.
+ */
+const VIEWPORT_ROWS = 80
 
 /** Shape returned by the in-page scrape, before mapping to SearchResult. */
 interface RawRow {
@@ -123,7 +211,78 @@ interface RawRow {
   rank: number
   /** The section header this row appeared under, lowercased ('' if none). */
   section: string
+  /**
+   * The row's timestamp **label**, exactly as the page renders it ("3:36 PM",
+   * "Yesterday", "9/26/2026, 3:36 PM") — or `''` when the row carries none we
+   * could read. Deliberately left unparsed here: `@shared/recency` owns that,
+   * host-side, so one tested implementation serves every platform and no
+   * adapter ever invents a timestamp of its own.
+   */
+  time: string
 }
+
+/**
+ * In-page: read one chat row's name, without letting the unread badge into it.
+ *
+ * Two lookups, in this order, and both matter:
+ *
+ *  - `titleIn` walks {@link SEL.rowTitle} *in order* and takes the first selector
+ *    that matches anywhere in the row. `querySelector` with a selector list does
+ *    not do this — it returns the first match in document order, and since the
+ *    title container is an ancestor of the title span, the container won every
+ *    time. Everything downstream read the container's `textContent`, which
+ *    carries WhatsApp's screen-reader unread badge: names came back as
+ *    "2 unread messagesAnas".
+ *  - `nameIn` prefers the element's own `title` attribute, and only falls back to
+ *    its text with any unread badge removed. Reading a container verbatim is the
+ *    second half of the same bug — the badge sits *before* the name inside it, so
+ *    it was prefixed on rather than ignored.
+ *
+ * The damage was not cosmetic. Because the display name doubles as the chat id,
+ * each unread count minted a *new* contact ("1 unread messageAnas",
+ * "2 unread messagesAnas", …) — that is the "3-4 contacts of the same person"
+ * report. And {@link FIND_ROW_EXPR} matches a row by its title, so a chat whose
+ * title read as "2 unread messagesAnas" could never be found by the name the app
+ * holds ("Anas"): `clean()` leaves `2unreadmessagesanas`, which is not `anas` and
+ * shares no digit tail. Navigation to those chats failed, taking every send to
+ * them with it.
+ *
+ * Exported for the DOM tests, which run it exactly as a page would.
+ */
+export const ROW_TITLE_LOOKUP = /* js */ `
+  const titleIn = (row) => {
+    for (const sel of ${JSON.stringify(SEL.rowTitle)}) {
+      const el = row.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  };
+  // The badge's own text, as a prefix. Stripped unconditionally rather than only
+  // when SEL.unread can be matched in the tree, because the two are independent
+  // facts and only one of them has to hold for the name to be wrong: the badge
+  // may be a plain span this build's selector list does not name (a clipped or
+  // aria-hidden node still contributes its text), and the container may be
+  // reached on a WhatsApp release whose markup differs from the one SEL.unread
+  // was written against. Reading the text and removing the phrase costs nothing
+  // and cannot be defeated by either.
+  const UNREAD_TEXT = /^\\s*\\d*\\s*unread\\s+messages?\\s*/i;
+  const stripBadge = (s) => {
+    const t = (s || '').trim();
+    if (!UNREAD_TEXT.test(t)) return t;
+    const stripped = t.replace(UNREAD_TEXT, '').trim();
+    return stripped.length > 0 ? stripped : t;
+  };
+  const nameIn = (el) => {
+    if (!el) return '';
+    const titled = (el.getAttribute('title') || '').trim();
+    if (titled) return stripBadge(titled);
+    // Only pay for the clone when there is a badge to strip; the titled path
+    // above is the one nearly every row takes.
+    if (!el.querySelector(${JSON.stringify(SEL.unread)})) return stripBadge(text(el));
+    const clone = el.cloneNode(true);
+    for (const badge of clone.querySelectorAll(${JSON.stringify(SEL.unread)})) badge.remove();
+    return stripBadge(text(clone));
+  };`
 
 /**
  * In-page row reader shared by search and recents. WhatsApp gives rows no stable
@@ -132,8 +291,12 @@ interface RawRow {
  *
  * `limit` bounds the scrape; `trackSections` records which "Chats"/"Contacts"/
  * "Messages" heading each row fell under.
+ *
+ * Exported so it can be executed against a real DOM in tests — it is a pure
+ * string builder with no Electron dependency, and it decides what every contact
+ * row the user ever sees actually contains.
  */
-const SCRAPE_ROWS = (limit: number, trackSections: boolean): string => /* js */ `
+export const SCRAPE_ROWS = (limit: number, trackSections: boolean): string => /* js */ `
   // Profile photos are usually plain https URLs on pps.whatsapp.net, which the
   // main process fetches through this platform's own session (see avatar-cache).
   // Occasionally they're same-origin blob: URLs instead, which nothing outside
@@ -153,17 +316,55 @@ const SCRAPE_ROWS = (limit: number, trackSections: boolean): string => /* js */ 
       return canvas.toDataURL('image/jpeg', 0.8);
     } catch (e) { return ''; }
   };
-  const rows = $$(${JSON.stringify(SEL.row)});
+  // SEL.row is a *fallback* list — alternatives to be tried in turn, the way
+  // pick() uses it. $$ unions it instead, and in WhatsApp a single chat row
+  // matches several entries at once: its own role="row", its cell-frame
+  // container, and its cell-frame title. Left alone that emitted every chat two
+  // to three times, which both inflated the payload and — because the rank
+  // counter advances once per emitted row rather than per chat — silently
+  // divided the effective limit by three. A real row is an outermost match, so
+  // drop anything nested inside another match.
+  const matched = $$(${JSON.stringify(SEL.row)});
+  const matchedSet = new Set(matched);
+  const rows = matched.filter((el) => {
+    for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+      if (matchedSet.has(parent)) return false;
+    }
+    return true;
+  });
+
+  // --- the row's name -------------------------------------------------------
+  ${ROW_TITLE_LOOKUP}
+
+  // --- the row's timestamp label -------------------------------------------
+  // WhatsApp re-creates the span that holds the time on every repaint and its
+  // class names are hashed, so neither can be keyed off — the label is found by
+  // its *content*. The shapes that count as a time, and the reading of them, are
+  // single-sourced with Telegram in in-page-time.ts.
+  ${IN_PAGE_TIME}
+  const timeOf = (row, nameEl, subtitleText) => {
+    // The name and the last-message preview are both titled on a chat row, and
+    // the preview's title carries whatever digits the message happened to
+    // contain — so both are ruled out by identity, not by shape.
+    const skip = (el) => {
+      if (nameEl && (el === nameEl || nameEl.contains(el))) return true;
+      if (el.closest('[data-testid*="status"], [data-testid*="unread"], [data-icon]')) return true;
+      const value = text(el);
+      return !!value && value === subtitleText;
+    };
+    return spTimeFromTitle(row, skip) || spTimeFromLeaves(row, skip, '');
+  };
+
   const out = [];
   let section = '';
   for (const it of rows) {
-    const titleEl = it.querySelector(${JSON.stringify(SEL.rowTitle)});
+    const titleEl = titleIn(it);
     if (!titleEl) {
       // A row with no title is a section heading ("Chats", "Messages", ...).
       ${trackSections ? 'const label = text(it); if (label) section = label.toLowerCase();' : ''}
       continue;
     }
-    const name = titleEl.getAttribute('title') || text(titleEl);
+    const name = nameIn(titleEl);
     if (!name) continue;
     const spans = $$('span[dir="ltr"], span[dir="auto"]', it).map(text).filter(Boolean);
     const subtitle = spans.find((s) => s && s !== name) || '';
@@ -174,11 +375,113 @@ const SCRAPE_ROWS = (limit: number, trackSections: boolean): string => /* js */ 
       avatarUrl: avatarOf(it.querySelector('img')),
       unread: !!it.querySelector(${JSON.stringify(SEL.unread)}),
       rank: out.length,
-      section: ${trackSections ? 'section' : "''"}
+      section: ${trackSections ? 'section' : "''"},
+      time: timeOf(it, titleEl, subtitle)
     });
     if (out.length >= ${limit}) break;
   }
   return out;`
+
+/**
+ * In-page normaliser for a contact/chat title.
+ *
+ * WhatsApp renders the same person slightly differently in the chat list, in
+ * search results and in the conversation header — bidi control characters, a
+ * non-breaking space, or punctuation varying between "+1 (555) 010-9999" and
+ * "+1 555 010 9999". Both sides of every comparison are folded through this
+ * first, so a mismatch is a genuine mismatch rather than a formatting artefact.
+ */
+const CLEAN_NAME = /* js */ `
+  const clean = (s) => (s || '')
+    .toLowerCase()
+    .replace(/[\\u200B-\\u200F\\u202A-\\u202E\\uFEFF\\u00A0]/g, '')
+    .replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim();`
+
+/**
+ * The single definition of "this title refers to that chat", shared by the
+ * header check and the row finder so the two can never drift apart and disagree
+ * about which conversation is open — the one bug here that silently sends a
+ * message to the wrong person.
+ *
+ * Three passes, strongest first: exact cleaned match; then an alphanumeric-only
+ * comparison, which forgives punctuation entirely; then, for phone-numbered
+ * contacts, a digits-only tail match (≥7 digits so it can't collapse two short
+ * names onto each other).
+ */
+const NAME_MATCHES = /* js */ `
+  const matches = (titleText, want, wNorm, wantDigits) => {
+    if (!titleText || !want) return false;
+    if (titleText === want) return true;
+    const tNorm = titleText.replace(/[^a-z0-9]/g, '');
+    if (tNorm && wNorm && tNorm === wNorm) return true;
+    if (wantDigits && wantDigits.length >= 7) {
+      const digits = titleText.replace(/\\D/g, '');
+      if (digits && (digits === wantDigits || digits.endsWith(wantDigits) || wantDigits.endsWith(digits))) return true;
+    }
+    return false;
+  };`
+
+/**
+ * Self-contained expression: is the conversation currently mounted in `#main`
+ * the one named `chatId`? Deliberately evaluated *inside* the page so callers
+ * can wrap it in `waitUntil` and poll it without a host round trip per attempt.
+ */
+const OPEN_CHAT_EXPR = (chatId: string): string => `(() => {
+  ${CLEAN_NAME}
+  const raw = ${JSON.stringify(chatId)};
+  const want = clean(raw);
+  if (!want) return false;
+  const wantDigits = raw.replace(/\\D/g, '');
+  const wNorm = want.replace(/[^a-z0-9]/g, '');
+  ${NAME_MATCHES}
+  const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]');
+  if (!main) return false;
+  const header = main.querySelector('header');
+  if (!header) return false;
+  const titleEls = header.querySelectorAll(
+    '[data-testid="conversation-info-header-chat-title"], div[role="button"] span[title], span[title]._ao3e, span[title], h2 span, h2'
+  );
+  for (const el of titleEls) {
+    // Status and action chrome also carry title attributes; neither is the chat's
+    // name, and reading one as the name is how a header check says "open" for the
+    // wrong conversation.
+    if (el.closest('[data-icon]') || el.closest('button') || el.closest('[data-testid*="status"]')) continue;
+    if (matches(clean(el.getAttribute('title') || text(el)), want, wNorm, wantDigits)) return true;
+  }
+  return false;
+})()`
+
+/**
+ * Self-contained expression yielding the chat-list row whose title refers to
+ * `chatId`, or null. Used both to detect a row and to measure it for a real
+ * click.
+ *
+ * Reads the title through {@link ROW_TITLE_LOOKUP} rather than a bare
+ * `querySelector`, and that is load-bearing rather than tidy: matching a row by
+ * a title that read as "2 unread messagesAnas" against the name "Anas" fails
+ * every way `matches` can compare them, so those chats could not be navigated to
+ * at all — and since every send navigates first, nothing sent to them arrived.
+ *
+ * Exported for the DOM tests, alongside {@link SCRAPE_ROWS}.
+ */
+export const FIND_ROW_EXPR = (chatId: string): string => `(() => {
+  ${CLEAN_NAME}
+  const raw = ${JSON.stringify(chatId)};
+  const want = clean(raw);
+  if (!want) return null;
+  const wantDigits = raw.replace(/\\D/g, '');
+  const wNorm = want.replace(/[^a-z0-9]/g, '');
+  ${NAME_MATCHES}
+  ${ROW_TITLE_LOOKUP}
+  for (const r of $$(${JSON.stringify(SEL.row)})) {
+    const titleEl = titleIn(r);
+    if (!titleEl) continue;
+    if (matches(clean(nameIn(titleEl)), want, wNorm, wantDigits)) return r;
+  }
+  return null;
+})()`
 
 /**
  * What the in-page scrape returns. `mediaCached` means "you already have this
@@ -226,6 +529,18 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
   async search(query: string): Promise<SearchResult[]> {
     const trimmed = query.trim()
     if (!trimmed) return []
+
+    // A popup keystroke must never get in front of a send. Both drive WhatsApp's
+    // *same* sidebar search box on the page's single main thread, so a search
+    // landing first makes every step of the send queue behind it — which is what
+    // turned an instant send into a multi-second one. So the search yields first.
+    //
+    // It then runs *regardless* of whether the send finished. Bailing out here
+    // would have been cheaper, but an empty array is not "deferred" to the popup —
+    // it is "no contact matches", and the user would watch their results vanish
+    // mid-send with no way to tell the two apart. A late answer beats a wrong one.
+    await this.waitForSendIdle(1500)
+
     if (!(await this.isLoggedIn())) return []
 
     // Drive WhatsApp's own search: it indexes contacts, groups and message
@@ -254,7 +569,8 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     )
 
     await this.resetSearch()
-    return this.dedupe(rows).map((row) => this.rowToResult(row))
+    const now = Date.now()
+    return this.dedupe(rows).map((row) => this.rowToResult(row, now))
   }
 
   async getRecentChats(limit: number): Promise<SearchResult[]> {
@@ -268,20 +584,80 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       degradeOnError: false,
       label: 'whatsapp: recents'
     })
-    // WhatsApp already lists most-recent-first; encode that as a synthetic
-    // descending timestamp so cross-platform merging keeps each platform's order.
-    const now = Date.now()
-    return rows.map((row, i) =>
-      this.buildResult({
-        chatId: row.chatId,
-        name: row.name,
-        subtitle: row.subtitle || undefined,
+    return this.rowsToResults(rows)
+  }
+
+  /**
+   * Every chat in the user's WhatsApp, by scrolling past what the virtualised
+   * list has mounted.
+   *
+   * This is the answer to "I only see five contacts": `getRecentChats` is capped
+   * by the ~60 rows WhatsApp keeps in the DOM, so on a real account it returns
+   * the top of the list and there is no way to ask for more. Walking the list is
+   * the only way to see the rest.
+   */
+  override async getAllContacts(opts: AllContactsOptions = {}): Promise<SearchResult[]> {
+    const max = Math.min(Math.max(1, opts.max ?? ALL_CONTACTS_MAX), ALL_CONTACTS_MAX)
+    if (!(await this.isLoggedIn())) return []
+
+    // A walk scrolls the user's own chat list for several seconds — every send
+    // waiting behind it. Yield first; and if a send is *already* running, hand
+    // back the shallow list instead of queueing: a short list now is what the
+    // user can act on, and the next walk will pick up the rest.
+    await this.waitForSendIdle(1500)
+    if (this.isSending()) return this.getRecentChats(max)
+
+    const rows = await this.walkChatList<RawRow>({
+      step: IN_PAGE_SCROLL_STEP(SCROLL_ROOTS, SEL.row, SCRAPE_ROWS(VIEWPORT_ROWS, false), CHAT_WALK_SETTLE_MS),
+      restore: (top) => IN_PAGE_SCROLL_RESTORE(SCROLL_ROOTS, top),
+      max,
+      timeoutMs: ALL_CONTACTS_TIMEOUT_MS,
+      // Batches are converted as they arrive so the popup can fill in during the
+      // walk. Their timestamps come from the rows found so far, which is the same
+      // reading the final list gets — only over a shorter list.
+      onProgress: (batch) => opts.onBatch?.(this.rowsToResults(batch)),
+      label: 'whatsapp: all contacts'
+    })
+    return this.rowsToResults(rows)
+  }
+
+  /**
+   * Chat-list rows → results, with real timestamps read from each row's own
+   * label.
+   *
+   * This used to fabricate `now - i * 60_000`, which put *every* WhatsApp row
+   * within a few minutes of now — so in the merged cross-platform list a WhatsApp
+   * chat from last month permanently outranked an Instagram chat messaged this
+   * morning, whose times come from a real API. The order the user saw was
+   * therefore "all of WhatsApp, then everyone else", which is the opposite of
+   * "recent ones on top".
+   *
+   * `resolveChatListTimes` returns the parsed time wherever a label yielded one,
+   * and — only for a row we could not read — a position anchored to a *readable
+   * neighbour*. An unreadable label can therefore never claim recency, which is
+   * the property the old code violated.
+   */
+  private rowsToResults(rows: readonly RawRow[]): SearchResult[] {
+    const times = resolveChatListTimes(
+      rows.map((row) => row.time),
+      Date.now()
+    )
+    return rows.map((row, i) => {
+      const name = stripUnreadBadge(row.name)
+      return this.buildResult({
+        chatId: stripUnreadBadge(row.chatId),
+        name,
+        // A preview equal to the name is not a preview — it is what the row's
+        // second line degrades to when the badge was read as the title and the
+        // name was left to be mistaken for the message. Dropping it is honest
+        // about having no preview rather than showing the contact to themselves.
+        subtitle: row.subtitle && row.subtitle !== name ? row.subtitle : undefined,
         avatarUrl: row.avatarUrl || undefined,
         unread: row.unread,
         matchScore: 1,
-        lastActivityAt: now - i * 60_000
+        lastActivityAt: times[i]
       })
-    )
+    })
   }
 
   /** Fetch recent messages from the active or specified WhatsApp conversation. */
@@ -304,7 +680,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
         await this.navigateToChat(chatId)
       }
     } catch {
-      // Degrade gracefully; continue to scrape if a conversation panel is already mounted
+      return []
     }
 
     const knownMedia = this.q([...this.mediaCache.keys()])
@@ -312,6 +688,14 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     const scraped = await this.run<ScrapedMessage[]>(
       `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
        if (!main) return [];
+
+       // Never scrape an unrelated open chat. This guard used to be a separate
+       // host-side check immediately before the scrape — which left a window in
+       // which a concurrent navigation could swap the conversation *after* the
+       // check passed and *before* the read, returning another person's messages
+       // as if they were this chat's. Asserting it inside the same script closes
+       // that window and saves a round trip on every poll.
+       if (!(${OPEN_CHAT_EXPR(chatId)})) return [];
 
        // Helper to convert in-page blob / canvas images to base64 data URLs with DOM-level cache
        const imgToDataUrl = (img) => {
@@ -502,7 +886,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
               const qText = spans.slice(1).join(' ') || spans[0];
               replyTo = {
                 senderName: qSender,
-                text: qText.replace(/\s*\d{1,2}:\d{2}(\s*[AP]M)?\s*$/i, '').trim()
+                text: qText.replace(/\\s*\\d{1,2}:\\d{2}(\\s*[AP]M)?\\s*$/i, '').trim()
               };
             }
           }
@@ -548,11 +932,11 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
           body = body
             .replace(/wds-ic-[a-z0-9-_]+/gi, '')
             .replace(/ic-[a-z0-9-_]+/gi, '')
-            .replace(/(?:^|\s)(?:1(?:\.5)?|2)\s*[xX\u00D7](?:\s|$)/g, ' ')
-            .replace(/\b(?:1\.5x|2x|1x)\b/gi, '')
-            .replace(/(?:[\s\u00A0\u202F]|\b)?\d{1,2}:\d{2}(?:[\s\u00A0\u202F]*[AP]M)?\s*$/i, '')
-            .replace(/(?:[\s\u00A0\u202F]|\b)?\d{1,2}[\s\u00A0\u202F]*[AP]M\s*$/i, '')
-            .replace(/^\[\d{1,2}:\d{2}.*?\]\s*.*?:/gi, '')
+            .replace(/(?:^|\\s)(?:1(?:\\.5)?|2)\\s*[xX\u00D7](?:\\s|$)/g, ' ')
+            .replace(/\\b(?:1\\.5x|2x|1x)\\b/gi, '')
+            .replace(/(?:[\\s\u00A0\u202F]|\\b)?\\d{1,2}:\\d{2}(?:[\\s\u00A0\u202F]*[AP]M)?\\s*$/i, '')
+            .replace(/(?:[\\s\u00A0\u202F]|\\b)?\\d{1,2}[\\s\u00A0\u202F]*[AP]M\\s*$/i, '')
+            .replace(/^\\[\\d{1,2}:\\d{2}.*?\\]\\s*.*?:/gi, '')
             .trim();
 
           // If body starts with quote text or quote sender, remove prefix
@@ -573,7 +957,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
           const hasRealSelectableText = !!el.querySelector('.selectable-text.copyable-text, span.selectable-text, span[data-lexical-text="true"]');
 
           // Check if body is duration-only (e.g. ":01", ":07", "0:05", "1:23")
-          const isDurationOnlyText = /^(?::?\d{1,2}(?::\d{2})?|\d{1,2}:\d{2})\s*(?:(?:1(?:\.5)?|2)\s*[xX\u00D7])?$/i.test(body);
+          const isDurationOnlyText = /^(?::?\\d{1,2}(?::\\d{2})?|\\d{1,2}:\\d{2})\\s*(?:(?:1(?:\\.5)?|2)\\s*[xX\u00D7])?$/i.test(body);
 
           let isVoice = false;
           let audioDuration = '';
@@ -581,7 +965,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
           if ((hasAudioTag || hasPttButton || isDurationOnlyText) && (!hasRealSelectableText || isDurationOnlyText)) {
             isVoice = true;
             if (isDurationOnlyText) {
-              const rawDur = body.replace(/(?:^|\s)(?:1(?:\.5)?|2)\s*[xX\u00D7].*$/i, '').trim();
+              const rawDur = body.replace(/(?:^|\\s)(?:1(?:\\.5)?|2)\\s*[xX\u00D7].*$/i, '').trim();
               audioDuration = rawDur.startsWith(':') ? ('0' + rawDur) : rawDur;
             }
             body = '🎤 Voice message';
@@ -625,7 +1009,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
               const spans = Array.from(searchRoot.querySelectorAll('span'));
               for (const sp of spans) {
                 const t = (sp.textContent || '').trim();
-                if (/^\d{1,2}:\d{2}$/.test(t) || /^:\d{2}$/.test(t)) {
+                if (/^\\d{1,2}:\\d{2}$/.test(t) || /^:\\d{2}$/.test(t)) {
                   audioDuration = t.startsWith(':') ? ('0' + t) : t;
                   break;
                 }
@@ -742,7 +1126,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
          if (isOut) {
            authorName = 'You';
          } else if (isGroupChat && pre) {
-           const nameMatch = pre.match(/\]\s*([^\]]+?):\s*$/);
+           const nameMatch = pre.match(/\\]\\s*([^\\]]+?):\\s*$/);
            if (nameMatch && nameMatch[1] && nameMatch[1].trim().length < 40) {
              authorName = nameMatch[1].trim();
            }
@@ -833,45 +1217,43 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
    * rather than assumed, so a failed open can't silently send to the wrong chat.
    */
   protected async navigateToChat(chatId: string): Promise<void> {
-    if (await this.chatIsOpen(chatId, true)) return
+    if (await this.chatIsOpen(chatId)) return
 
     if (this.activeNavPromise && this.activeNavChatId === chatId) {
       await this.activeNavPromise
-      if (await this.chatIsOpen(chatId, true)) return
+      if (await this.chatIsOpen(chatId)) return
+    }
+
+    while (this.activeNavPromise) {
+      try {
+        await this.activeNavPromise
+      } catch {
+        // ignore errors from previous nav
+      }
+      if (await this.chatIsOpen(chatId)) return
     }
 
     const runNav = async (): Promise<void> => {
-      // 1. FAST PATH: Check if the target chat is ALREADY visible in recent chats (#pane-side)
-      const findVisibleRowExpr = `(() => {
-        const clean = (s) => (s || '').toLowerCase().replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ').replace(/\\s+/g, ' ').trim();
-        const want = clean(${this.q(chatId)});
-        const wantDigits = ${this.q(chatId)}.replace(/\\D/g, '');
-        const rows = $$(${this.q(SEL.row)});
-        for (const r of rows) {
-          const t = r.querySelector(${this.q(SEL.rowTitle)});
-          const title = clean(t ? (t.getAttribute('title') || text(t)) : '');
-          if (!title) continue;
-          if (title === want) return r;
-          if (wantDigits && wantDigits.length >= 7) {
-            const digits = title.replace(/\\D/g, '');
-            if (digits === wantDigits || digits.endsWith(wantDigits) || wantDigits.endsWith(digits)) return r;
-          }
-        }
-        return null;
-      })()`
-
-      const visibleRowExists = await this.run<boolean>(`Boolean(${findVisibleRowExpr})`, { fallback: false, label: 'whatsapp: check visible' })
-      if (visibleRowExists) {
-        const clicked = await this.clickElement(findVisibleRowExpr, { timeoutMs: 2500, label: 'whatsapp: click visible chat' })
-        if (clicked) {
-          for (let i = 0; i < 20; i++) {
-            if (await this.chatIsOpen(chatId, false)) return
-            await this.settle(80)
-          }
-        }
+      // 1. FAST PATH — the target may already be rendered in the chat list. One
+      //    round trip both decides *and* measures it: `clickElement` evaluates the
+      //    row expression, and returns false when it finds nothing. The previous
+      //    separate existence probe meant this (heaviest) DOM query ran twice on
+      //    every send, and paid a round trip to be told "no".
+      //
+      //    `timeoutMs: 1` is deliberate and load-bearing: clickElement waits for
+      //    the element until its timeout, and this is a *probe*, not a wait. A
+      //    generous value here would stall every send by that much in the common
+      //    case, where the row simply is not in the DOM (WhatsApp's list is
+      //    virtualised). One check now, no spinning — exactly the old semantics.
+      if (await this.clickElement(FIND_ROW_EXPR(chatId), { timeoutMs: 1, label: 'whatsapp: click visible chat' })) {
+        if (await this.awaitChatOpen(chatId, 2500)) return
       }
 
-      // 2. SEARCH PATH: Drive WhatsApp's search box without pre-cancelling
+      // 2. SEARCH PATH — focus WhatsApp's sidebar search box and search the target.
+      //    The 80ms pause lives inside resetSearch so the clear has been processed
+      //    before we type, without costing a separate round trip.
+      await this.resetSearch(80)
+
       const typed = await this.fillField({
         selectors: SEL.searchBox,
         text: chatId,
@@ -880,72 +1262,35 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       })
       if (!typed) throw new Error('WhatsApp search box not available')
 
-      // Poll up to 4 seconds for a matching search result row
-      const findRowExpr = `(() => {
-        const clean = (s) => (s || '').toLowerCase().replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ').replace(/\\s+/g, ' ').trim();
-        const want = clean(${this.q(chatId)});
-        const wantDigits = ${this.q(chatId)}.replace(/\\D/g, '');
-        const rows = $$(${this.q(SEL.row)});
-        const titled = [];
-        for (const r of rows) {
-          const t = r.querySelector(${this.q(SEL.rowTitle)});
-          const title = t ? (t.getAttribute('title') || text(t)) : '';
-          if (title) {
-            titled.push({ r, cleanTitle: clean(title), rawTitle: title });
-          }
-        }
-        // 1. Exact clean match (highest priority)
-        let hit = titled.find((x) => x.cleanTitle === want);
-        if (hit) return hit.r;
+      // WhatsApp's React / Lexical search handler only runs its query off a native
+      // event, so the dispatch is still required — but the settle, the poll and the
+      // presence check now share ONE round trip instead of one round trip per
+      // attempt plus a 100ms sleep alongside each. At 40ms in-page granularity this
+      // finds the row sooner than the old 100ms cadence ever could.
+      const found = await this.run<boolean>(
+        `const box = pick(${this.q(SEL.searchBox)});
+         if (box) {
+           box.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: ${this.q(chatId)} }));
+           box.dispatchEvent(new Event('change', { bubbles: true }));
+         }
+         return Boolean(await waitUntil(() => (${FIND_ROW_EXPR(chatId)}), 4500, 40));`,
+        { fallback: false, degradeOnError: false, label: 'whatsapp: await row' }
+      )
 
-        // 2. Phone number digits match
-        if (wantDigits && wantDigits.length >= 7) {
-          hit = titled.find((x) => {
-            const digits = x.cleanTitle.replace(/\\D/g, '');
-            return digits === wantDigits || digits.endsWith(wantDigits) || wantDigits.endsWith(digits);
-          });
-          if (hit) return hit.r;
-        }
-
-        // 3. Starts with match (e.g. "Ahmad" matching "Ahmad Bukhari" only if no exact "Ahmad" exists)
-        hit = titled.find((x) => x.cleanTitle.startsWith(want) || want.startsWith(x.cleanTitle));
-        if (hit) return hit.r;
-
-        // 4. Substring match
-        hit = titled.find((x) => x.cleanTitle.includes(want));
-        if (hit) return hit.r;
-
-        return null;
-      })()`
-
-      let rowFound = false
-      for (let i = 0; i < 40; i++) {
-        rowFound = await this.run<boolean>(`Boolean(${findRowExpr})`, { fallback: false, label: 'whatsapp: poll row' })
-        if (rowFound) break
-        await this.settle(100)
-      }
-
-      if (!rowFound) {
+      if (!found) {
         await this.resetSearch()
         throw new Error(`WhatsApp: no chat found matching "${chatId}"`)
       }
 
-      const clicked = await this.clickElement(findRowExpr, {
-        timeoutMs: 4000,
-        label: 'whatsapp: open chat'
-      })
-      if (!clicked) {
+      if (!(await this.clickElement(FIND_ROW_EXPR(chatId), { timeoutMs: 4000, label: 'whatsapp: open chat' }))) {
         await this.resetSearch()
         throw new Error(`WhatsApp: could not click chat for "${chatId}"`)
       }
 
-      // Wait up to 4s and verify that the target chat actually opened in the header
-      let opened = false
-      for (let i = 0; i < 35; i++) {
-        opened = await this.chatIsOpen(chatId, false)
-        if (opened) break
-        await this.settle(100)
-      }
+      // Verify the *conversation header* actually matches before we hand the
+      // composer to the caller: a click that landed on the wrong row must fail
+      // loudly here rather than send the user's message to the wrong person.
+      const opened = await this.awaitChatOpen(chatId, 4000)
 
       // Clean search box so left pane returns to normal
       await this.resetSearch()
@@ -971,9 +1316,18 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       const ok = await this.pasteImageAndSend({
         composer: SEL.composer,
         image,
-        // After attaching, WhatsApp shows a preview dialog with its own send icon.
+        // After attaching, WhatsApp replaces its footer with a media editor that
+        // carries its own send icon — which is what `preview` is here to witness.
+        // Without it the pause before submitting was a flat 600ms sleep and the
+        // submit was a guess: if the editor had not rendered yet there was no
+        // send button to click, so `submitComposer` fell through to Enter, which
+        // the editor ignores. The image then sat unsent in a preview dialog the
+        // user never saw. Given the selectors, the pause becomes a poll that
+        // returns the moment the editor is really up, so the budget is only spent
+        // when the attach actually is slow.
+        preview: MEDIA_PREVIEW,
         sendSelector: SEL.sendButton.join(','),
-        settleMs: 600,
+        settleMs: 3000,
         label: 'whatsapp'
       })
       if (!ok) throw new Error('WhatsApp: could not send the image')
@@ -998,182 +1352,228 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     })
   }
 
+  /**
+   * Send a file the user picked — a photo, a video, a document — by handing it
+   * to WhatsApp's own composer and letting WhatsApp's own preview send it.
+   */
+  async sendMedia(chatId: string, media: OutgoingMedia): Promise<void> {
+    return this.withSendPriority(async () => {
+      await this.navigateToChat(chatId)
+      const ok = await this.attachMediaAndSend({
+        composer: SEL.composer,
+        media,
+        preview: MEDIA_PREVIEW,
+        // The media editor and the document dialog both carry WhatsApp's own send
+        // button; Enter alone does not submit either of them.
+        sendSelector: SEL.sendButton.join(','),
+        label: 'whatsapp'
+      })
+      if (!ok) throw new Error(`WhatsApp: could not send ${media.name}`)
+    })
+  }
+
   async sendVoiceNote(chatId: string, audioDataUrl: string, duration?: string): Promise<void> {
     return this.withSendPriority(() => this.runSendVoiceNote(chatId, audioDataUrl, duration))
   }
 
+  /**
+   * Send a voice note by driving WhatsApp's own microphone button.
+   *
+   * Two routes, in order of how good the result is:
+   *
+   *  1. **Push-to-talk**, which produces a real voice note — waveform, duration,
+   *     working play button — because it is WhatsApp's own recorder doing the work
+   *     and all SyncPaws does is stand in for the microphone.
+   *  2. **Attaching the audio as a file**, which WhatsApp Web renders as a
+   *     playable audio message. Worse-looking, still listenable, and it works when
+   *     the recorder cannot be driven at all.
+   *
+   * What this deliberately no longer does is *report success* for a recording the
+   * first route never actually made. The previous version pressed the mic button
+   * with a single click — a press and a release in the same tick, which for a
+   * push-to-talk control is a recording zero milliseconds long — and then declared
+   * victory regardless. That is the shape of the reported bug exactly: a voice note
+   * that would not play, and was gone from the chat on the next visit, because
+   * there was never any audio in it.
+   */
   private async runSendVoiceNote(chatId: string, audioDataUrl: string, durationStr?: string): Promise<void> {
+    // Refuse a clip with nothing in it before touching the page. A silent
+    // recording has a duration, decodes and uploads perfectly well, so both routes
+    // below will happily deliver it and the user only discovers it is empty when
+    // they play it back — a voice note that arrives, looks right, and has no voice.
+    // Measured here rather than trusted, and reported as a failure with a reason.
+    const clip = await this.probeAudioClip(audioDataUrl, 'wa-vn')
+    if (!clip) {
+      throw new Error('WhatsApp: the recording was empty (no audio reached the recorder)')
+    }
+    if (clip.peak < SILENT_PEAK) {
+      this.log.warn(`wa-vn: recording is silent (peak ${clip.peak.toFixed(5)}), not sending`)
+      throw new Error('WhatsApp: the recording came out silent — please record again')
+    }
+
     await this.navigateToChat(chatId)
 
-    this.log.info(`voice note: initiating native PTT streaming send for chat ${chatId}`)
+    // Counted before the mic is touched, because the thread is the only witness a
+    // voice note has. Both of the flow's own checkpoints are unreliable in the
+    // direction that matters: the send control can be legitimately absent (see
+    // below), and the composer says nothing at all about an audio message. The
+    // count is what turns "I could not confirm this" into "it is in the chat".
+    const voiceNotesBefore = await this.countOutgoingVoiceNotes(chatId)
 
-    // ── 1. Hook getUserMedia & create virtual audio stream in page context ───
-    const streamRes = await this.run<{ ok: boolean; duration: number }>(
-      `try {
-         window.__sp_audioCtx = window.__sp_audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-         if (window.__sp_audioCtx.state === 'suspended') {
-           await window.__sp_audioCtx.resume();
-         }
+    const recorded = await this.sendVoiceNoteViaPushToTalk({
+      micExpr: PTT_BUTTON,
+      sendExpr: PTT_SEND,
+      audioDataUrl,
+      durationStr,
+      label: 'wa-vn'
+    })
+    if (recorded) return
 
-         const dataUrl = ${this.q(audioDataUrl)};
-         const comma = dataUrl.indexOf(',');
-         const binary = atob(dataUrl.slice(comma + 1));
-         const bytes = new Uint8Array(binary.length);
-         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-
-         // Decode audio into PCM buffer so we get exact duration and pristine playback
-         const audioBuffer = await window.__sp_audioCtx.decodeAudioData(bytes.buffer.slice(0));
-         window.__sp_audioBuffer = audioBuffer;
-
-         const dest = window.__sp_audioCtx.createMediaStreamDestination();
-         window.__sp_voiceDest = dest;
-         window.__sp_voiceStream = dest.stream;
-
-         if (!window.__sp_gum_hooked) {
-           window.__sp_gum_hooked = true;
-           const origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-           navigator.mediaDevices.getUserMedia = async function(constraints) {
-             if (constraints && constraints.audio && window.__sp_voiceStream) {
-               return window.__sp_voiceStream;
-             }
-             return origGUM(constraints);
-           };
-         }
-         return { ok: true, duration: audioBuffer.duration };
-       } catch (err) {
-         console.error('Audio stream setup error', err);
-         return { ok: false, duration: 0 };
-       }`,
-      { fallback: { ok: false, duration: 0 }, degradeOnError: false, label: 'wa-vn: setup audio stream' }
-    )
-
-    this.log.info(`voice note: audio stream initialized: ${streamRes.ok} (pcm duration: ${streamRes.duration}s)`)
-
-    // ── 2. Click WhatsApp's native microphone (PTT) button ───────────────────
-    const pttBtnExpr = 'pick(["footer span[data-icon=\'ptt\']", "footer button[aria-label*=\'Voice\' i]", "span[data-icon=\'ptt\']", "span[data-icon=\'microphone\']", "[data-testid=\'ptt\']"])'
-    const recStarted = await this.clickElement(pttBtnExpr, { timeoutMs: 3000, label: 'wa-vn: click mic button' })
-
-    if (recStarted) {
-      this.log.info('voice note: recording started via native PTT button')
-
-      // ── 3. Play audio through the virtual microphone stream ───────────────
-      await this.run(
-        `try {
-           if (window.__sp_audioCtx && window.__sp_audioBuffer && window.__sp_voiceDest) {
-             if (window.__sp_audioCtx.state === 'suspended') {
-               await window.__sp_audioCtx.resume();
-             }
-             if (window.__sp_currentSource) {
-               try { window.__sp_currentSource.stop(); } catch {}
-             }
-             const source = window.__sp_audioCtx.createBufferSource();
-             source.buffer = window.__sp_audioBuffer;
-             source.connect(window.__sp_voiceDest);
-             window.__sp_currentSource = source;
-             source.start(0);
-             return true;
-           }
-           return false;
-         } catch (e) {
-           console.error('AudioBuffer playback error', e);
-           return false;
-         }`,
-        { fallback: false, degradeOnError: false, label: 'wa-vn: play audio stream' }
-      )
-
-      // ── 4. Calculate duration and wait for playback to complete ───────────
-      let parsedSec = 0
-      if (durationStr) {
-        const parts = durationStr.split(':').map((p) => parseInt(p, 10))
-        if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-          parsedSec = parts[0] * 60 + parts[1]
-        }
-      }
-      const durationSec = streamRes.duration > 0 ? streamRes.duration : (parsedSec > 0 ? parsedSec : 3)
-      const waitMs = Math.min(Math.max(Math.round(durationSec * 1000), 1200), 120000)
-      this.log.info(`voice note: streaming audio for ${waitMs}ms`)
-      await this.settle(waitMs + 450)
-
-      // ── 5. Click WhatsApp's native green PTT Send button ──────────────────
-      const pttSendExpr = 'pick(["span[data-icon=\'ptt-send\']", "footer [data-icon=\'ptt-send\']", "[data-testid=\'ptt-send\']", "span[data-icon=\'send\']", "button[aria-label*=\'Send\' i]"])'
-      const sent = await this.clickElement(pttSendExpr, { timeoutMs: 4000, label: 'wa-vn: click ptt send' })
-      if (!sent) {
-        await this.pressKey('Enter')
-      }
-
-      this.log.info('voice note: native PTT voice note transmitted!')
-      await this.settle(500)
+    // Push-to-talk did not hand us a recording to confirm — and that is not the
+    // same thing as nothing having been sent. WhatsApp's mic is press-and-hold,
+    // so releasing it *is* the send: the note is already on its way and the send
+    // control the check above waited for is never rendered. Treating a missing
+    // control as a failure is what reported a delivered note as failed, and it is
+    // also what made the fallback below run on top of it.
+    if (voiceNotesBefore >= 0 && (await this.awaitNewOutgoingVoiceNote(chatId, voiceNotesBefore))) {
+      this.log.info('wa-vn: the release sent the note — confirmed in the thread')
       return
     }
 
-    this.log.warn('voice note: mic button not found, falling back to document upload')
-
-    // ── Fallback Document Upload ─────────────────────────────────────────────
-    const comma = audioDataUrl.indexOf(',')
-    if (comma === -1) throw new Error('Invalid audio data url')
-    const binary = Buffer.from(audioDataUrl.slice(comma + 1), 'base64')
-    const { app } = require('electron')
-    const { join } = require('path')
-    const { writeFileSync, unlinkSync } = require('fs')
-    const tempFile = join(app.getPath('temp'), `syncpaws-vn-${Date.now()}.ogg`)
-    writeFileSync(tempFile, binary)
-
-    try {
-      const attachSelector = 'pick(["span[data-icon=\'plus\']", "span[data-icon=\'attach-menu-plus\']", "[data-testid=\'attach-menu-plus\']", "span[data-icon=\'clip\']"])'
-      await this.clickElement(attachSelector, { timeoutMs: 2000, label: 'wa-vn: open attach' })
-      await this.settle(300)
-
-      await this.run<boolean>(
-        `const dataUrl = ${this.q(audioDataUrl)};
-         const comma = dataUrl.indexOf(',');
-         const meta = dataUrl.slice(0, comma);
-         const mime = (meta.match(/data:([^;]+)/) || [])[1] || 'audio/ogg';
-         const binary = atob(dataUrl.slice(comma + 1));
-         const bytes = new Uint8Array(binary.length);
-         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-         const file = new File([bytes], 'voice-message.ogg', { type: mime });
-         const dt = new DataTransfer();
-         dt.items.add(file);
-
-         const main = document.querySelector('#main') || document.body;
-         main.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
-         main.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
-         main.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
-         return true;`,
-        { fallback: false, degradeOnError: false, label: 'wa-vn: drop' }
-      )
-
-      await this.settle(2000)
-      const sendExpr = 'pick(["span[data-icon=\'send\']", "span[data-icon=\'wds-ic-send-filled\']", "[data-testid=\'send\']"])'
-      const sent = await this.clickElement(sendExpr, { timeoutMs: 6000, label: 'wa-vn: click send' })
-      if (!sent) await this.pressKey('Enter')
-      this.log.info('sent voice note audio via document upload')
-    } finally {
-      try { unlinkSync(tempFile) } catch {}
+    this.log.warn('wa-vn: push-to-talk unavailable — attaching the audio as a file instead')
+    if (!(await this.attachAudioAndSend(audioDataUrl))) {
+      throw new Error('WhatsApp: the voice note could not be sent')
     }
+  }
+
+  /**
+   * How many voice notes the user has sent in the open thread, or `-1` when the
+   * page cannot answer — no `#main`, or a different chat mounted in it.
+   *
+   * Deliberately built on the same anchors the thread scraper uses
+   * (`div.message-out`, and the audio/playback controls that mark a note), so
+   * this cannot drift away from what the popup shows the user: if the transcript
+   * disagrees with this count, the transcript is what the user is looking at.
+   * `-1` is a distinct answer from `0` and must stay that way — an unreadable
+   * page and a page with no voice notes in it are different facts, and only one
+   * of them is safe to compare against.
+   */
+  private async countOutgoingVoiceNotes(chatId: string): Promise<number> {
+    return this.run<number>(
+      `const main = document.querySelector('#main');
+       if (!main) return -1;
+       if (!(${OPEN_CHAT_EXPR(chatId)})) return -1;
+       let n = 0;
+       for (const el of $$('div.message-out', main)) {
+         // Inner quote wrappers carry the same class; only the outermost bubble is
+         // a message, which is the same rule the scraper applies to its rows.
+         if (el.parentElement && el.parentElement.closest('.message-out, .message-in')) continue;
+         const controls = el.querySelector('audio, button[aria-label*="Play" i], button[aria-label*="Pause" i], [data-icon="play"], [data-icon="pause"], [data-icon*="audio"], [data-icon*="ptt"], [data-testid*="audio"], [data-testid*="ptt"], [role="slider"], [aria-label*="Voice" i]');
+         if (controls) n++;
+       }
+       return n;`,
+      { fallback: -1, degradeOnError: false, label: 'wa-vn: count voice notes' }
+    )
+  }
+
+  /**
+   * Wait for the thread to show one more outgoing voice note than `baseline`.
+   *
+   * The count is re-read rather than the newest bubble inspected, so a note that
+   * lands while an earlier scrape is still in flight cannot be mistaken for the
+   * one being waited on — WhatsApp uploads a voice note before it renders it, so
+   * "has it appeared yet" genuinely is a question worth asking more than once.
+   */
+  private async awaitNewOutgoingVoiceNote(
+    chatId: string,
+    baseline: number,
+    timeoutMs = 8000
+  ): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const now = await this.countOutgoingVoiceNotes(chatId)
+      if (now > baseline) return true
+      if (Date.now() >= deadline) return false
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  }
+
+  /**
+   * Hand the audio to WhatsApp's composer as a file and send it.
+   *
+   * This is the same *paste onto the composer* route images take, deliberately.
+   * The previous version clicked a guessed attach button (`span[data-icon='plus']`)
+   * and then dropped the file on `#main`; that icon no longer exists in current
+   * WhatsApp Web, so `clickElement` timed out and the whole send threw before the
+   * drop ever ran — the fallback that existed to rescue a failed recording was
+   * itself the reason no voice note arrived. Worse, when the drop *did* fire it
+   * produced nothing checkable, and the send was reported as successful anyway.
+   *
+   * So: one proven mechanism, and a preview to verify it against. WhatsApp only
+   * renders its media editor once it has genuinely accepted the file, which makes
+   * "the editor appeared" the honest precondition for submitting, and "the editor
+   * went away" the honest proof that the submit worked.
+   *
+   * The file is built inside the page straight from the data URL; nothing is ever
+   * written to disk.
+   */
+  private async attachAudioAndSend(audioDataUrl: string): Promise<boolean> {
+    const pasted = await this.run<boolean>(
+      `const file = await fileFromDataUrl(${this.q(audioDataUrl)}, 'voice-message.webm', 'audio/webm');
+       if (!file) return false;
+       const c = await waitFor(() => pick(${this.q(SEL.composer)}), 6000);
+       if (!c) return false;
+       focusField(c);
+       if (!pasteFile(c, file)) return false;
+       return Boolean(await waitUntil(() => pick(${this.q(MEDIA_PREVIEW)}), 4000, 60));`,
+      { fallback: false, degradeOnError: false, label: 'wa-vn: attach audio' }
+    )
+    if (!pasted) {
+      this.log.warn('wa-vn: WhatsApp did not take the audio file')
+      return false
+    }
+
+    await this.submitComposer(SEL.sendButton.join(','))
+
+    // The editor going away is the proof, and it is the only one available here:
+    // the composer is empty either way for an attachment, so unlike a text send it
+    // cannot witness anything. Without this the fallback reported success purely
+    // because it had clicked something.
+    const sent = await this.run<boolean>(
+      `return Boolean(await waitUntil(() => !pick(${this.q(MEDIA_PREVIEW)}), 4000, 80));`,
+      { fallback: false, degradeOnError: false, label: 'wa-vn: confirm audio sent' }
+    )
+    if (sent) this.log.info('wa-vn: audio sent as a file attachment')
+    else this.log.warn('wa-vn: the audio preview never closed — nothing was sent')
+    return sent
   }
 
   async playVoiceNote(chatId: string, messageId?: string, _text?: string): Promise<boolean> {
     return this.withSendPriority(async () => {
       await this.navigateToChat(chatId)
       return this.run<boolean>(
-      `const findPlayBtn = () => {
-         if (${this.q(messageId || '')}) {
-           const row = document.querySelector(\`[data-id="\${${this.q(messageId || '')}}"]\`);
-           if (row) {
-             const btn = row.querySelector('[data-icon="audio-play"], [data-icon="ptt-play"], button[aria-label*="Play" i], [data-icon="audio-pause"], [data-icon="ptt-pause"], button[aria-label*="Pause" i]');
-             if (btn) return btn;
-           }
+        // Playback is scoped to the message the user actually tapped. The old
+        // version fell back to *the last play button in the thread* whenever the
+        // id lookup came up empty, which either plays nothing (the common case —
+        // an id it cannot resolve) or, worse, plays somebody else's note and
+        // reports success. Returning false lets the popup say so instead.
+        `const BTN = '[data-icon="audio-play"], [data-icon="ptt-play"], button[aria-label*="Play" i], [data-icon="audio-pause"], [data-icon="ptt-pause"], button[aria-label*="Pause" i]';
+         const id = ${this.q(messageId || '')};
+         if (id) {
+           const anchor = document.querySelector('[data-id="' + id + '"]');
+           if (!anchor) return false;
+           const btn = anchor.matches(BTN) ? anchor : anchor.querySelector(BTN);
+           if (!btn) return false;
+           btn.click();
+           return true;
          }
-         const playBtns = Array.from(document.querySelectorAll('#main [data-icon="audio-play"], #main [data-icon="ptt-play"], #main button[aria-label*="Play" i], #main [data-icon="audio-pause"], #main [data-icon="ptt-pause"]'));
-         return playBtns[playBtns.length - 1] || null;
-       };
-       const btn = findPlayBtn();
-       if (btn) {
-         btn.click();
-         return true;
-       }
-       return false;`,
+         // Nothing to go on: no id was reported for this message, so the newest
+         // note is the only candidate — and the one the user is looking at.
+         const playBtns = Array.from(document.querySelectorAll('#main [data-icon="audio-play"], #main [data-icon="ptt-play"], #main button[aria-label*="Play" i], #main [data-icon="audio-pause"], #main [data-icon="ptt-pause"], #main button[aria-label*="Pause" i]'));
+         const last = playBtns[playBtns.length - 1];
+         if (!last) return false;
+         last.click();
+         return true;`,
         { fallback: false, degradeOnError: false, label: 'whatsapp: play voice note' }
       )
     })
@@ -1186,39 +1586,38 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     super.dispose()
   }
 
-  private async chatIsOpen(chatId: string, strict = true): Promise<boolean> {
+  /** Is the conversation currently mounted in `#main` the one named `chatId`? */
+  private async chatIsOpen(chatId: string): Promise<boolean> {
+    return this.run<boolean>(`return Boolean(${OPEN_CHAT_EXPR(chatId)});`, {
+      fallback: false,
+      degradeOnError: false,
+      label: 'whatsapp: chat open?'
+    })
+  }
+
+  /**
+   * Wait for a chat to finish opening, in ONE round trip. The page polls its own
+   * header at 50ms until it matches or the budget runs out, so the host pays a
+   * single `executeJavaScript` instead of a round trip plus a sleep per attempt.
+   */
+  private awaitChatOpen(chatId: string, timeoutMs: number): Promise<boolean> {
     return this.run<boolean>(
-      `const clean = (s) => (s || '').toLowerCase().replace(/[\\(\\)\\[\\]\\{\\}\\-_,.]/g, ' ').replace(/\\s+/g, ' ').trim();
-       const want = clean(${this.q(chatId)});
-       const wantDigits = ${this.q(chatId)}.replace(/\\D/g, '');
-       const isStrict = ${strict ? 'true' : 'false'};
-       const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
-       if (!main) return false;
-
-       // Check conversation header text / title
-       const header = main.querySelector('header');
-       if (header) {
-         const titleEl = header.querySelector('span[title], div[title], h2, [data-testid="conversation-info-header-chat-title"]');
-         const titleText = clean(titleEl ? (titleEl.getAttribute('title') || text(titleEl)) : '');
-         if (titleText) {
-           if (titleText === want) return true;
-           if (!isStrict && (titleText.startsWith(want) || want.startsWith(titleText))) return true;
-         }
-         if (wantDigits && wantDigits.length >= 7) {
-           const titleDigits = titleText.replace(/\\D/g, '');
-           if (titleDigits && (titleDigits === wantDigits || titleDigits.endsWith(wantDigits) || wantDigits.endsWith(titleDigits))) {
-             return true;
-           }
-         }
-       }
-
-       return false;`,
-      { fallback: false, degradeOnError: false, label: 'whatsapp: chat open?' }
+      `return Boolean(await waitUntil(() => (${OPEN_CHAT_EXPR(chatId)}), ${timeoutMs}, 50));`,
+      { fallback: false, degradeOnError: false, label: 'whatsapp: await chat open' }
     )
   }
 
-  /** Clear the search box so the user's own window isn't left mid-search without sending Escape. */
-  private async resetSearch(): Promise<void> {
+  /**
+   * Clear the search box so the user's own window isn't left mid-search without
+   * sending Escape.
+   *
+   * `settleMs` folds a post-clear pause into this *same* round trip. The search
+   * path needs that pause — WhatsApp's React/Lexical box must have processed the
+   * clear before new text is typed, or the two runs concatenate — and taking it
+   * here rather than as a following `settle()` call saves a host round trip on
+   * the critical path of every send. Cleanup calls pass 0.
+   */
+  private async resetSearch(settleMs = 0): Promise<void> {
     await this.run<void>(
       `const box = pick(${this.q(SEL.searchBox)});
        if (box) {
@@ -1230,8 +1629,9 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
            box.dispatchEvent(new Event('input', { bubbles: true }));
          }
        }
-       const cancelBtn = document.querySelector('button[aria-label="Cancel search"], button[aria-label*="Cancel" i], [data-icon="x-alt"], [data-icon="x"]');
-       if (cancelBtn) cancelBtn.click();`,
+       const cancelBtn = document.querySelector('#side button[aria-label*="Cancel" i], #side [data-icon="x-alt"], #side [data-icon="x"], #side [data-icon="back"]');
+       if (cancelBtn) cancelBtn.click();
+       ${settleMs > 0 ? `await sleep(${settleMs});` : ''}`,
       { fallback: undefined, degradeOnError: false, label: 'whatsapp: reset search' }
     )
   }
@@ -1244,11 +1644,17 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
   private dedupe(rows: RawRow[]): RawRow[] {
     const seen = new Map<string, RawRow>()
     for (const row of rows) {
-      const key = row.name.trim().toLowerCase()
+      // Key on the *repaired* name, so a badge-carrying row and its clean twin
+      // are one result rather than two. Since the restored name is what the row
+      // is emitted with, keying on the raw one would collapse nothing and hand
+      // the popup a pair of near-identical hits for the same person.
+      const name = stripUnreadBadge(row.name)
+      const repaired: RawRow = { ...row, name, chatId: stripUnreadBadge(row.chatId) }
+      const key = name.trim().toLowerCase()
       const existing = seen.get(key)
       // A name-section hit always beats a message-section one for the same chat.
       if (!existing || (existing.section === MESSAGE_SECTION && row.section !== MESSAGE_SECTION)) {
-        seen.set(key, { ...row, rank: existing ? existing.rank : row.rank })
+        seen.set(key, { ...repaired, rank: existing ? existing.rank : row.rank })
       }
     }
     return [...seen.values()]
@@ -1258,14 +1664,23 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
    * WhatsApp judged relevance itself, so list position is the ranking signal and
    * `matchedByPlatform` tells the ranker not to second-guess it with a local
    * string metric that would score "Basitt" against "Basit" as zero.
+   *
+   * Per-row parsing only — deliberately *not* `resolveChatListTimes`. Search
+   * results are ordered by relevance, not recency, so anchoring an unreadable row
+   * to the row below it would assert an ordering the list does not carry. Here an
+   * unparsed label simply yields no timestamp. Instagram's search results already
+   * carry theirs, so this is also what stops WhatsApp's from being the only
+   * platform with no recency signal to break ties with.
    */
-  private rowToResult(row: RawRow): SearchResult {
+  private rowToResult(row: RawRow, now: number): SearchResult {
+    const name = stripUnreadBadge(row.name)
     return this.buildResult({
-      chatId: row.chatId,
-      name: row.name,
-      subtitle: row.subtitle || undefined,
+      chatId: stripUnreadBadge(row.chatId),
+      name,
+      subtitle: row.subtitle && row.subtitle !== name ? row.subtitle : undefined,
       avatarUrl: row.avatarUrl || undefined,
       unread: row.unread,
+      lastActivityAt: parseChatListTime(row.time, now),
       matchedByPlatform: true,
       matchedInMessage: row.section === MESSAGE_SECTION,
       // Higher rows are better matches; decay gently with position.

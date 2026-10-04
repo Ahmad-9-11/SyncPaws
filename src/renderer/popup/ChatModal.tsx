@@ -111,6 +111,122 @@ const localAudioMap = new Map<string, { url: string; dataUrl: string; duration: 
 // Module-level media URL cache to preserve image thumbnails seamlessly across background polls
 const localMediaMap = new Map<string, string>()
 
+/**
+ * The microphone stream, opened once per open conversation and reused.
+ *
+ * Starting a recording used to mean opening a capture device first, every single
+ * time: on Windows that is a WASAPI device init, and each note stopped its own
+ * stream the moment it finished so the next one paid for it again. That wait sat
+ * directly behind the mic button — the "takes too long to start up" the user
+ * sees. Holding the stream makes the device already-live by the time anyone
+ * reaches the button.
+ *
+ * Released when the conversation closes rather than kept for the app's lifetime:
+ * a microphone held open while SyncPaws sits idle keeps the OS recording
+ * indicator lit, and that is not a thing to do for the sake of a warm cache.
+ */
+let warmMicStream: MediaStream | null = null
+let warmMicPromise: Promise<MediaStream> | null = null
+
+/** A live microphone stream, opening one only when the warm one has gone. */
+function acquireMicStream(): Promise<MediaStream> {
+  if (warmMicStream && warmMicStream.getAudioTracks().some((t) => t.readyState === 'live')) {
+    return Promise.resolve(warmMicStream)
+  }
+  if (!warmMicPromise) {
+    // `echoCancellation`/`noiseSuppression` are off deliberately: both make the
+    // browser run a calibration pass on the device before the first sample, and
+    // neither helps a recording that is not a live call.
+    warmMicPromise = navigator.mediaDevices
+      .getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } })
+      .then((stream) => {
+        warmMicStream = stream
+        return stream
+      })
+      .finally(() => {
+        warmMicPromise = null
+      })
+  }
+  return warmMicPromise
+}
+
+/**
+ * Open the microphone ahead of time — but only where the user has already
+ * granted it.
+ *
+ * The permission gate is the point. Opening a capture device unprompted would
+ * make a permission dialog appear the moment someone taps a chat, before they
+ * have shown any intention of recording; a warm cache is not worth asking for
+ * something the user did not ask for. Once the permission *is* granted, the
+ * prompt is behind us and the device can be brought up quietly.
+ */
+async function prewarmMicStream(): Promise<void> {
+  if (warmMicStream) return
+  try {
+    const status = await navigator.permissions.query({ name: 'microphone' as PermissionName })
+    if (status.state !== 'granted') return
+  } catch {
+    // No Permissions API for this origin — say nothing and open on demand.
+    return
+  }
+  try {
+    await acquireMicStream()
+  } catch {
+    // No device, or it disappeared between the check and the open. Not worth
+    // reporting: recording opens one itself and reports its own failure.
+  }
+}
+
+function releaseMicStream(): void {
+  warmMicStream?.getTracks().forEach((track) => track.stop())
+  warmMicStream = null
+}
+
+/**
+ * Peak sample amplitude below which a recording counts as silence — 0.1% of full
+ * scale. Room tone alone sits orders of magnitude above it, so this catches a
+ * recorder that received no audio at all rather than judging how loudly someone
+ * spoke. Mirrors the threshold the platform adapters apply before sending.
+ */
+const SILENT_PEAK = 0.001
+
+/**
+ * The loudest sample in a recorded clip, or `null` when it cannot be decoded.
+ *
+ * There is no cheaper way to tell a working recording from an empty one. As bytes
+ * a silent clip is not smaller, shorter or otherwise distinguishable: it has a
+ * duration, it decodes, it uploads, and the platform renders it as a voice note
+ * with a waveform and a play button that plays nothing. Measuring the peak is what
+ * lets this app notice before it sends anything.
+ */
+async function peakOf(blob: Blob): Promise<number | null> {
+  try {
+    const Ctor =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!Ctor) return null
+    const bytes = await blob.arrayBuffer()
+    const ctx = new Ctor()
+    try {
+      const buffer = await ctx.decodeAudioData(bytes)
+      if (!buffer || !buffer.duration) return null
+      // Every channel: a clip can be silent on one and audible on the other.
+      let peak = 0
+      for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+        const data = buffer.getChannelData(ch)
+        for (let i = 0; i < data.length; i++) {
+          const v = data[i] < 0 ? -data[i] : data[i]
+          if (v > peak) peak = v
+        }
+      }
+      return peak
+    } finally {
+      void ctx.close()
+    }
+  } catch {
+    return null
+  }
+}
+
 function getInitialCachedMessages(cacheKey: string): ChatMessage[] {
   if (localThreadCache.has(cacheKey)) {
     const cached = localThreadCache.get(cacheKey)!
@@ -202,6 +318,7 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
   const [imageZoom, setImageZoom] = useState(1)
   const [imagePan, setImagePan] = useState({ x: 0, y: 0 })
   const [isRecording, setIsRecording] = useState(false)
+  const [isStartingRecording, setIsStartingRecording] = useState(false)
   const [recordingTime, setRecordingTime] = useState(0)
   const isImagePanningRef = useRef(false)
   const imagePanStartRef = useRef({ x: 0, y: 0 })
@@ -312,10 +429,12 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
         setMessages((prev) => {
           if (msgs.length === 0) return prev
 
-          // Retrieve cached audio items for this conversation
+          // Locally recorded clips for this conversation, oldest first. Each keeps
+          // its own key: a clip's identity is the note it was recorded for, and the
+          // fallback below has to be able to say which clips it has already placed.
           const cachedAudios = Array.from(localAudioMap.entries())
             .filter(([k]) => k.startsWith(cacheKey))
-            .map(([, v]) => v)
+            .map(([key, value]) => ({ key, ...value }))
             .sort((a, b) => a.timestamp - b.timestamp)
 
           const merged = [...msgs]
@@ -332,18 +451,6 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
               }
             }
           }
-
-          // Attach cached audio URLs to outgoing voice messages
-          const outgoingVoices = merged.filter((m) => m.type === 'voice' && m.isOutgoing)
-          outgoingVoices.forEach((m, i) => {
-            const cached = cachedAudios[i] || cachedAudios[cachedAudios.length - 1]
-            if (cached && !m.mediaUrl) {
-              m.mediaUrl = cached.url
-              if (!m.audioDuration || m.audioDuration === '0:18') {
-                m.audioDuration = cached.duration
-              }
-            }
-          })
 
           // Retain all pending local/optimistic messages that aren't yet echoed back by the platform.
           const localMessages = prev.filter(
@@ -389,6 +496,13 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
               if (loc.mediaUrl) {
                 merged[matchIdx].mediaUrl = loc.mediaUrl
                 localMediaMap.set(merged[matchIdx].id, loc.mediaUrl)
+                // Re-file the recording under the id the platform gave this message.
+                // The optimistic bubble that owned this key is retiring in favour of
+                // the real one, and letting the key retire with it left the clip
+                // reachable only by the timestamp fallback below — a guess, made
+                // every poll, for a link that was known exactly right here.
+                const own = localAudioMap.get(`${cacheKey}:${loc.id}`)
+                if (own) localAudioMap.set(`${cacheKey}:${merged[matchIdx].id}`, own)
               }
               if (loc.audioDuration && (!merged[matchIdx].audioDuration || merged[matchIdx].audioDuration === '0:18')) {
                 merged[matchIdx].audioDuration = loc.audioDuration
@@ -399,6 +513,50 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
             } else {
               // Not echoed yet — keep the bubble on screen exactly where the user saw it.
               merged.push(loc)
+            }
+          }
+
+          // Attach a locally recorded clip to the outgoing bubble it belongs to.
+          //
+          // Deliberately *after* the reconcile pass above, so identity wins: a clip
+          // that was matched to its echo there is already on the bubble and in the
+          // cache under the echo's id, and `m.mediaUrl` short-circuits this. What is
+          // left are the bubbles that match could not reach — a note recorded before
+          // this popup opened, or one whose echo only turned up after the optimistic
+          // bubble retired.
+          //
+          // The previous version paired by *position*: `cachedAudios[i]` against the
+          // i-th outgoing voice in the thread. Those are the same note only when every
+          // voice note in the chat was recorded here, in that order, with nothing
+          // sent from another device in between. Whenever they diverge it puts one
+          // recording's audio under another message — the user's own words on the
+          // wrong bubble. So the fallback matches on the clip's own timestamp, spends
+          // each clip at most once, and leaves a bubble alone rather than guess.
+          const placedRecordings = new Set<string>()
+          for (const m of merged) {
+            if (m.type !== 'voice' || !m.isOutgoing || m.mediaUrl) continue
+            // The clip's own key first: while the optimistic bubble is still on
+            // screen its id *is* the key the recorder filed it under.
+            const exact = localAudioMap.get(`${cacheKey}:${m.id}`)?.url || localMediaMap.get(m.id)
+            if (exact) {
+              m.mediaUrl = exact
+              localMediaMap.set(m.id, exact)
+              continue
+            }
+            // ±2 minutes: the scraped timestamp is minute-granular and the local one
+            // is exact, so this is tight enough to tell two notes apart and loose
+            // enough to survive the rounding.
+            const sentAt = m.timestamp
+            const byTime = sentAt
+              ? cachedAudios.find(
+                  (c) => !placedRecordings.has(c.key) && Math.abs(c.timestamp - sentAt) <= 120_000
+                )
+              : undefined
+            if (byTime) {
+              placedRecordings.add(byTime.key)
+              m.mediaUrl = byTime.url
+              localMediaMap.set(m.id, byTime.url)
+              if (!m.audioDuration || m.audioDuration === '0:18') m.audioDuration = byTime.duration
             }
           }
 
@@ -467,6 +625,10 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
 
     requestAnimationFrame(() => inputRef.current?.focus())
 
+    // Bring the capture device up while the user is still reading the thread, so
+    // the mic button responds immediately rather than after a device open.
+    void prewarmMicStream()
+
     return () => {
       isMountedRef.current = false
       clearInterval(timer)
@@ -475,6 +637,7 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop()
       }
+      releaseMicStream()
     }
   }, [loadMessages])
 
@@ -622,9 +785,14 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
     sendQueueRef.current = sendQueueRef.current
       .then(async () => {
         try {
-          const results = await window.syncpaws.sendClipboard([
-            { platformId: chat.platformId, chatId: chat.chatId, name: chat.name }
-          ])
+          const results = await window.syncpaws.sendClipboard(
+            [{ platformId: chat.platformId, chatId: chat.chatId, name: chat.name }],
+            // The very bytes the optimistic bubble above is showing. Main used to
+            // re-read the OS clipboard when this landed, so the picture on the
+            // user's screen and the picture in the message were two independent
+            // reads of something the user can change at any moment.
+            clipboardImage
+          )
           markStatus(results.every((r) => r.ok) ? 'sent' : 'failed')
         } catch {
           markStatus('failed')
@@ -643,6 +811,7 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
   const startRecording = useCallback(async () => {
     if (isStartingRecordingRef.current || isRecording) return
     isStartingRecordingRef.current = true
+    setIsStartingRecording(true)
     try {
       if (recordingTimerRef.current) {
         clearInterval(recordingTimerRef.current)
@@ -652,11 +821,9 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
         try { mediaRecorderRef.current.stop() } catch {}
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      if (!isMountedRef.current) {
-        stream.getTracks().forEach((t) => t.stop())
-        return
-      }
+      // The stream is the warm one wherever there is one; see `acquireMicStream`.
+      const stream = await acquireMicStream()
+      if (!isMountedRef.current) return
 
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
@@ -674,65 +841,112 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
       recorder.onstop = () => {
         const actualMime = recorder.mimeType || mimeType || 'audio/webm'
         const blob = new Blob(audioChunksRef.current, { type: actualMime })
-        const url = URL.createObjectURL(blob)
         const durSecs = Math.max(1, recordingTimeRef.current)
         const m = Math.floor(durSecs / 60)
         const s = durSecs % 60
         const durStr = `${m}:${s < 10 ? '0' : ''}${s}`
 
         const optimisticId = `vn-${Date.now()}`
-        const vnMsg: ChatMessage = {
-          id: optimisticId,
-          text: '🎤 Voice message',
-          isOutgoing: true,
-          type: 'voice',
-          audioDuration: durStr,
-          mediaUrl: url,
-          timestamp: Date.now(),
-          status: 'sending'
-        }
-        localAudioMap.set(`${cacheKey}:${optimisticId}`, { url, dataUrl: '', duration: durStr, timestamp: Date.now() })
-        setMessages((prev) => [...prev, vnMsg])
-        scrollToBottom(true)
 
-        // Convert audio blob to data URL and send as real audio file to the platform
-        const reader = new FileReader()
-        reader.onloadend = async () => {
-          const dataUrl = reader.result as string
-          localAudioMap.set(`${cacheKey}:${optimisticId}`, { url, dataUrl, duration: durStr, timestamp: Date.now() })
-          sendBusyRef.current++
-          sendQueueRef.current = sendQueueRef.current
-            .then(async () => {
-              try {
-                const results = await window.syncpaws.sendVoiceNote(
-                  [{ platformId: chat.platformId, chatId: chat.chatId, name: chat.name }],
-                  dataUrl,
-                  durStr
-                )
-                const ok = results.every((r) => r.ok)
-                if (isMountedRef.current) {
-                  setMessages((prev) =>
-                    prev.map((m) => (m.id === optimisticId ? { ...m, status: ok ? 'sent' : 'failed' } : m))
-                  )
-                }
-                setTimeout(() => void loadMessages(true), 800)
-              } catch {
-                if (isMountedRef.current) {
-                  setMessages((prev) =>
-                    prev.map((m) => (m.id === optimisticId ? { ...m, status: 'failed' } : m))
-                  )
-                }
-              } finally {
-                sendBusyRef.current = Math.max(0, sendBusyRef.current - 1)
+        void (async () => {
+          // Measure what was actually captured before promising anything. A
+          // recording with no audio in it is byte-for-byte indistinguishable from
+          // a good one downstream — same container, same duration, decodes and
+          // uploads happily — so the only place it can be caught is here, and the
+          // only thing worth doing about it is refusing to send it.
+          const peak = blob.size > 0 ? await peakOf(blob) : null
+          if (peak === null || peak < SILENT_PEAK) {
+            // The warm stream is the prime suspect. `acquireMicStream` holds one
+            // capture device open for the whole conversation, and a device that
+            // has gone quiet does not necessarily mark its track as ended — the
+            // stream still reports itself `live`, so every later recording on it
+            // is silence too. Dropping it costs one device open on the next
+            // attempt and is what stops one bad recording from becoming all of
+            // them.
+            releaseMicStream()
+            if (!isMountedRef.current) return
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: optimisticId,
+                text:
+                  peak === null
+                    ? '🎤 Recording failed — nothing was captured'
+                    : '🎤 Silent recording — no audio was captured, please try again',
+                isOutgoing: true,
+                type: 'text',
+                timestamp: Date.now(),
+                status: 'failed'
               }
-            })
-            .catch(() => {
-              /* never let one failed send wedge the queue */
-            })
-        }
-        reader.readAsDataURL(blob)
+            ])
+            scrollToBottom(true)
+            return
+          }
 
-        stream.getTracks().forEach((t) => t.stop())
+          const url = URL.createObjectURL(blob)
+          const vnMsg: ChatMessage = {
+            id: optimisticId,
+            text: '🎤 Voice message',
+            isOutgoing: true,
+            type: 'voice',
+            audioDuration: durStr,
+            mediaUrl: url,
+            timestamp: Date.now(),
+            status: 'sending'
+          }
+          if (!isMountedRef.current) return
+          localAudioMap.set(`${cacheKey}:${optimisticId}`, { url, dataUrl: '', duration: durStr, timestamp: Date.now() })
+          setMessages((prev) => [...prev, vnMsg])
+          scrollToBottom(true)
+
+          // Convert audio blob to data URL and send as real audio file to the platform
+          const reader = new FileReader()
+          reader.onloadend = async () => {
+            const dataUrl = reader.result as string
+            localAudioMap.set(`${cacheKey}:${optimisticId}`, { url, dataUrl, duration: durStr, timestamp: Date.now() })
+            sendBusyRef.current++
+            sendQueueRef.current = sendQueueRef.current
+              .then(async () => {
+                try {
+                  const results = await window.syncpaws.sendVoiceNote(
+                    [{ platformId: chat.platformId, chatId: chat.chatId, name: chat.name }],
+                    dataUrl,
+                    durStr
+                  )
+                  const ok = results.every((r) => r.ok)
+                  if (isMountedRef.current) {
+                    setMessages((prev) =>
+                      prev.map((m) => (m.id === optimisticId ? { ...m, status: ok ? 'sent' : 'failed' } : m))
+                    )
+                  }
+                  setTimeout(() => void loadMessages(true), 800)
+                } catch {
+                  if (isMountedRef.current) {
+                    setMessages((prev) =>
+                      prev.map((m) => (m.id === optimisticId ? { ...m, status: 'failed' } : m))
+                    )
+                  }
+                  // Read the thread back even on a reported failure. A voice note is
+                  // sent by releasing the mic, so a throw here describes our own
+                  // confirmation step at least as often as it describes WhatsApp —
+                  // and a note that did go is sitting in the chat either way. Without
+                  // this the only witness is the ✕ we just drew, which is how a
+                  // delivered message ends up looking unsent indefinitely.
+                  setTimeout(() => void loadMessages(true), 800)
+                } finally {
+                  sendBusyRef.current = Math.max(0, sendBusyRef.current - 1)
+                }
+              })
+              .catch(() => {
+                /* never let one failed send wedge the queue */
+              })
+          }
+          reader.readAsDataURL(blob)
+        })()
+
+        // Deliberately *not* stopping the tracks: the stream stays warm so the next
+        // note in this conversation skips the device open entirely. It is released
+        // when the conversation closes — see `releaseMicStream`.
       }
 
       recorder.start(100) // collect data every 100ms
@@ -749,11 +963,13 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
       // Mic permission denied or unavailable
     } finally {
       isStartingRecordingRef.current = false
+      setIsStartingRecording(false)
     }
   }, [chat, scrollToBottom, isRecording])
 
   const stopRecording = useCallback(() => {
     isStartingRecordingRef.current = false
+    setIsStartingRecording(false)
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop()
     }
@@ -979,7 +1195,12 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
                   }
                 }}
                 onPlayVoiceNote={(msg) => {
-                  void window.syncpaws.playVoiceNote({
+                  // Handed back to the player, not discarded: it is the only thing
+                  // that knows whether anything was actually audible, and it is
+                  // what turns a silent no-op into a visible failure. On a note
+                  // whose bytes the adapter already shipped, nothing is called
+                  // here at all — the player has the audio and plays it itself.
+                  return window.syncpaws.playVoiceNote({
                     platformId: chat.platformId,
                     chatId: chat.chatId,
                     messageId: msg.id,
@@ -1090,6 +1311,7 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
           {/* Voice Note Record Button */}
           <button
             type="button"
+            disabled={isStartingRecording}
             onClick={() => {
               if (isRecording) {
                 stopRecording()
@@ -1097,15 +1319,25 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
                 void startRecording()
               }
             }}
-            title={isRecording ? 'Stop recording' : 'Record voice note'}
+            title={
+              isStartingRecording
+                ? 'Connecting microphone…'
+                : isRecording
+                  ? 'Stop recording'
+                  : 'Record voice note'
+            }
             className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-all active:scale-95 ${
               isRecording
                 ? 'bg-red-500 text-white shadow-lg shadow-red-500/30 animate-pulse'
-                : 'text-fg-muted hover:bg-surface-2 hover:text-accent'
+                : isStartingRecording
+                  ? 'bg-red-500/20 text-red-500 ring-2 ring-red-500 animate-pulse'
+                  : 'text-fg-muted hover:bg-surface-2 hover:text-accent'
             }`}
           >
             {isRecording ? (
               <span className="h-3.5 w-3.5 rounded-sm bg-white" />
+            ) : isStartingRecording ? (
+              <span className="h-3.5 w-3.5 rounded-full border-2 border-red-500 border-t-transparent animate-spin" />
             ) : (
               <MicIcon size={18} />
             )}
@@ -1119,6 +1351,11 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
                 {Math.floor(recordingTime / 60)}:{String(recordingTime % 60).padStart(2, '0')}
               </span>
               <span className="text-[12px] text-fg-subtle truncate">Recording…</span>
+            </div>
+          ) : isStartingRecording ? (
+            <div className="flex h-10 flex-1 items-center gap-2.5 rounded-full bg-red-500/10 dark:bg-red-500/15 px-3.5 ring-1 ring-inset ring-red-500/30 transition-all animate-in fade-in duration-150">
+              <span className="h-2.5 w-2.5 rounded-full bg-red-500 animate-ping shrink-0" />
+              <span className="text-[13px] font-medium text-red-500 dark:text-red-400">Starting microphone…</span>
             </div>
           ) : (
             <div

@@ -407,11 +407,11 @@ function WebSessionCard({
     }
   }
 
-  const handleSignIn = async (): Promise<void> => {
+  const handleSignIn = async (external = true): Promise<void> => {
     setError(null)
     setBusy(true)
     try {
-      await window.syncpaws.ai.revealLogin(provider.providerId)
+      await window.syncpaws.ai.revealLogin(provider.providerId, { externalBrowser: external })
     } catch (err: any) {
       setError(err?.message || String(err))
     } finally {
@@ -693,6 +693,25 @@ function WebSessionCard({
           )}
         </div>
       </div>
+
+      {/* The escape hatch. "Sign in" opens the system browser because that is the
+          only route Google will accept — an embedded browser attempting OAuth is
+          refused no matter what user agent it presents. But the system browser
+          route needs the SyncPaws Companion extension loaded, and without it the
+          sign-in page has no way to hand the session back, so a user who cannot
+          or will not install it would otherwise be left with a button that only
+          ever fails. Offering the in-app window here means that case degrades to
+          "you may have to sign in again" rather than "you cannot sign in". */}
+      {!isConnected && (
+        <button
+          type="button"
+          onClick={() => handleSignIn(false)}
+          disabled={busy}
+          className="text-micro font-medium text-fg-subtle hover:text-fg transition-colors underline decoration-dotted underline-offset-2 disabled:opacity-50"
+        >
+          Companion extension not installed? Sign in inside SyncPaws instead
+        </button>
+      )}
     </div>
   )
 }

@@ -1,14 +1,19 @@
 /**
  * ResultList — the scrollable body of the popup. Renders a small section header
- * ("Recent" for the empty query, otherwise a match count), the rows themselves,
- * and the empty / loading / error placeholders. Keeps the keyboard-highlighted
- * row scrolled into view.
+ * ("Contacts · N" for the empty query, otherwise a match count), the rows
+ * themselves, and the empty / loading / error placeholders. Keeps the
+ * keyboard-highlighted row scrolled into view, and pages the contact index in as
+ * the user reaches the bottom.
  */
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import type { SearchResult } from '@shared/types'
 import { usePopupStore, resultKey } from './store'
+import { useContactList } from './hooks'
 import { ResultRow } from './ResultRow'
 import { PawIcon, AlertIcon } from '../shared/icons'
+
+/** How close to the bottom (px) the user must scroll before the next page loads. */
+const LOAD_MORE_THRESHOLD_PX = 240
 
 interface ResultListProps {
   onToggle: (result: SearchResult) => void
@@ -25,7 +30,10 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
   const selected = usePopupStore((s) => s.selected)
   const sending = usePopupStore((s) => s.sending)
   const sendResults = usePopupStore((s) => s.sendResults)
+  const contactsTotal = usePopupStore((s) => s.contactsTotal)
   const setHighlight = usePopupStore((s) => s.setHighlight)
+
+  const { loadingMore, hasMore, loadMore } = useContactList()
 
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -36,6 +44,17 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
     const row = container.querySelector<HTMLElement>(`[data-index="${highlight}"]`)
     row?.scrollIntoView({ block: 'nearest' })
   }, [highlight])
+
+  // Fetch ahead of the bottom rather than at it, so the list keeps moving
+  // instead of stopping dead and then jumping. `loadMore` ignores repeat calls
+  // while a page is in flight or the index is exhausted, so the scroll event's
+  // frequency is not a problem.
+  const onScroll = useCallback((): void => {
+    const container = scrollRef.current
+    if (!container) return
+    const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight
+    if (distanceToBottom <= LOAD_MORE_THRESHOLD_PX) loadMore()
+  }, [loadMore])
 
   const isSearch = query.trim().length > 0
 
@@ -48,7 +67,7 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
       return (
         <Placeholder
           icon={<PawIcon size={24} />}
-          title={isSearch ? 'Searching…' : 'Loading recents…'}
+          title={isSearch ? 'Searching…' : 'Loading contacts…'}
           muted
         />
       )
@@ -58,7 +77,7 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
     ) : (
       <Placeholder
         icon={<PawIcon size={24} />}
-        title="No recent chats yet"
+        title="No contacts yet"
         hint="Connect a platform in Settings to get started."
       />
     )
@@ -69,13 +88,28 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
 
   return (
     <div className="min-h-0 flex-1 overflow-hidden">
-      <div className="px-sm pb-1 pt-xs text-micro font-semibold uppercase tracking-wide text-fg-subtle">
-        {isSearch ? `${results.length} result${results.length === 1 ? '' : 's'}` : 'Recent'}
+      <div className="flex items-baseline justify-between px-sm pb-1 pt-xs">
+        <span className="text-micro font-semibold uppercase tracking-wide text-fg-subtle">
+          {isSearch ? `${results.length} result${results.length === 1 ? '' : 's'}` : 'Contacts'}
+        </span>
+        {!isSearch && (
+          <span className="text-micro text-fg-subtle">
+            {/* `contactsTotal` is the whole index; `results.length` is what has been
+                paged in so far. During a cold walk the two differ, and seeing the
+                number climb is how the user knows more is still coming. */}
+            {loadingMore
+              ? `${results.length} of ${contactsTotal}`
+              : hasMore
+                ? `${contactsTotal} contacts`
+                : `${results.length}`}
+          </span>
+        )}
       </div>
       <div
         ref={scrollRef}
         role="listbox"
-        aria-label={isSearch ? 'Search results' : 'Recent chats'}
+        aria-label={isSearch ? 'Search results' : 'Contacts'}
+        onScroll={onScroll}
         className="sp-scroll max-h-[300px] overflow-y-auto px-1 pb-1"
       >
         {results.map((result, index) => (
@@ -93,6 +127,11 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
             onHover={setHighlight}
           />
         ))}
+        {!isSearch && hasMore && (
+          <div className="px-sm py-2 text-center text-micro text-fg-subtle">
+            {loadingMore ? 'Loading more…' : 'Scroll for more'}
+          </div>
+        )}
       </div>
     </div>
   )

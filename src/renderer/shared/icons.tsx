@@ -230,6 +230,43 @@ export function CopyIcon(props: IconProps): JSX.Element {
   )
 }
 
+/** A file with a folded corner — the shape of "something you can save". */
+export function FileIcon(props: IconProps): JSX.Element {
+  return (
+    <svg {...base(props)}>
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <path d="M14 2v6h6" />
+    </svg>
+  )
+}
+
+/** The action affordance on a downloadable file: an arrow into a tray. */
+export function DownloadIcon(props: IconProps): JSX.Element {
+  return (
+    <svg {...base(props)}>
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <path d="M7 10l5 5 5-5" />
+      <path d="M12 15V3" />
+    </svg>
+  )
+}
+
+/** Shown while a download is in flight. */
+export function LoaderIcon(props: IconProps): JSX.Element {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 3v4" />
+      <path d="M12 17v4" />
+      <path d="M3 12h4" />
+      <path d="M17 12h4" />
+      <path d="M5.6 5.6l2.8 2.8" />
+      <path d="M15.6 15.6l2.8 2.8" />
+      <path d="M18.4 5.6l-2.8 2.8" />
+      <path d="M8.4 15.6l-2.8 2.8" />
+    </svg>
+  )
+}
+
 export function HeartIcon({ size = 18, filled = false, ...props }: IconProps & { filled?: boolean }): JSX.Element {
   return (
     <svg

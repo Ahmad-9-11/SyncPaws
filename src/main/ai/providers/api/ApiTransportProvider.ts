@@ -225,7 +225,13 @@ export class ApiTransportProvider implements AIProvider {
         userMessage: `No API key is stored for ${this.displayName}. Add one in Settings, or use a provider you are signed in to.`
       })
     }
-    return { key, modelId: req.modelId ?? this.defaultModelId }
+    // `'current'` is the web-session picker's word for "whatever the site has
+    // selected", and the renderer puts it in `selectedModelId` by default. It
+    // means nothing to an HTTP API — it would be sent as a literal model name and
+    // come back as a 404 on every request. Only a real id wins here; anything
+    // else falls through to this provider's configured default.
+    const requested = req.modelId && req.modelId !== 'current' ? req.modelId : null
+    return { key, modelId: requested ?? this.defaultModelId }
   }
 
   /** Normalise a transport failure and keep the session state honest. */
