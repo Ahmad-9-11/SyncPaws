@@ -37,7 +37,13 @@ import {
   type AllContactsOptions,
   type LoginState
 } from './base-platform'
-import { IN_PAGE_SCROLL_RESTORE, IN_PAGE_SCROLL_STEP } from './in-page-scroll'
+import {
+  IN_PAGE_SCROLL_BACK_STEP,
+  IN_PAGE_SCROLL_BOTTOM,
+  IN_PAGE_SCROLL_RESTORE,
+  IN_PAGE_SCROLL_STEP,
+  type ScrollBackStep
+} from './in-page-scroll'
 import { IN_PAGE_TIME } from './in-page-time'
 
 /** All WhatsApp-Web-specific selectors. Ordered arrays = fallbacks tried in turn. */
@@ -200,6 +206,41 @@ const SCROLL_ROOTS = ['#pane-side', '#side'] as const
  * number is nil, since the rows are being read anyway.
  */
 const VIEWPORT_ROWS = 80
+
+/**
+ * Where the conversation itself lives, for the scroll-back walk.
+ *
+ * Ordered most specific first, because the walk takes the first of these that
+ * measures as scrollable and otherwise scans its descendants — so a stable
+ * container is worth naming ahead of the broad `#main` fallback.
+ */
+const CHAT_SCROLL_ROOTS = [
+  'div[data-testid="conversation-panel-messages"]',
+  '#main .copyable-area > div[tabindex]',
+  '#main'
+] as const
+
+/** A message bubble, as WhatsApp Web renders one. */
+const MESSAGE_ROWS = 'div.message-out, div.message-in'
+
+/**
+ * How far back the scroll-back walk will go, and for how long.
+ *
+ * Bounded on both axes because the walk drives the user's own thread: a chat
+ * with years behind it would otherwise be scrolled through indefinitely, and the
+ * whole time a send is waiting. Four hundred messages is well past the point
+ * where a swipe through a mini-chat is useful, and the caps are far more likely
+ * to be reached than the wall clock.
+ */
+const HISTORY_MAX_MESSAGES = 400
+const HISTORY_WALK_TIMEOUT_MS = 25_000
+/** Steps without a new message before the thread is called exhausted. */
+const HISTORY_IDLE_STEPS = 3
+/**
+ * Bubbles read per step. WhatsApp keeps a few dozen mounted around the viewport;
+ * this is comfortably above that, so a step never paginates its own window.
+ */
+const HISTORY_STEP_WINDOW = 120
 
 /** Shape returned by the in-page scrape, before mapping to SearchResult. */
 interface RawRow {
@@ -440,16 +481,33 @@ const OPEN_CHAT_EXPR = (chatId: string): string => `(() => {
   if (!main) return false;
   const header = main.querySelector('header');
   if (!header) return false;
+  // Anything in the header that could be carrying the conversation's name.
+  //
+  // The skip rules that used to guard this loop — closest('button'),
+  // closest('[data-icon]'), status chrome — are gone on purpose, and they are
+  // why a chat that was open on screen got reported as "not open". They existed
+  // to stop a *titled* action control being read as the name, but matches()
+  // already refuses anything that is not this conversation's own name, so an
+  // exact-title guard cannot admit that false positive. All the skips could
+  // still do was throw the real title away on whichever WhatsApp release
+  // happens to render the name inside one of those wrappers — and with every
+  // candidate skipped the answer is a flat "no", with nothing to distinguish it
+  // from a click that opened nothing at all.
+  //
+  // (No backticks in this block: it is inside a template literal, where a
+  // backtick ends the string. Comments are not exempt.)
   const titleEls = header.querySelectorAll(
-    '[data-testid="conversation-info-header-chat-title"], div[role="button"] span[title], span[title]._ao3e, span[title], h2 span, h2'
+    '[data-testid="conversation-info-header-chat-title"], div[role="button"] span[title], span[title]._ao3e, span[title], [title], h2 span, h2, h1'
   );
   for (const el of titleEls) {
-    // Status and action chrome also carry title attributes; neither is the chat's
-    // name, and reading one as the name is how a header check says "open" for the
-    // wrong conversation.
-    if (el.closest('[data-icon]') || el.closest('button') || el.closest('[data-testid*="status"]')) continue;
     if (matches(clean(el.getAttribute('title') || text(el)), want, wNorm, wantDigits)) return true;
   }
+  // The header read whole, for a build that puts the name somewhere none of the
+  // above name. Exact equality only: the header of a chat with a status line
+  // reads "Ahmad, online", and accepting a *prefix* here would let the chat
+  // "Ahmad" match the header of "Ahmad Khan" — a wrong-chat answer, which is the
+  // one outcome this whole function exists to prevent.
+  if (clean(text(header)) === want) return true;
   return false;
 })()`
 
@@ -502,6 +560,37 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
    */
   private mediaCache = new Map<string, string>()
   private static readonly MEDIA_CACHE_MAX = 120
+
+  /**
+   * Older messages read back per chat, oldest first.
+   *
+   * Held here rather than in the popup because the popup *replaces* its list
+   * with each poll's payload — bar the optimistic sends it is still reconciling
+   * — so history that lived only in the renderer would be wiped by the next
+   * scrape, 1.2 seconds later. Returning the merged thread from every read is
+   * what makes loaded history stay loaded.
+   */
+  private historyCache = new Map<string, ChatMessage[]>()
+
+  /**
+   * Chats whose scroll-back walk has run.
+   *
+   * The walk takes seconds and scrolls the user's own thread, so it happens once
+   * per chat per launch rather than once per poll. Cleared again if the walk gave
+   * up before it could report anything, so a chat opened while a send was busy
+   * still gets its history on a later attempt.
+   */
+  private historyWalked = new Set<string>()
+
+  /** The walk in flight, so a poll storm cannot start a second one. */
+  private historyWalk: Promise<void> | null = null
+
+  /**
+   * Last scrape diagnosis logged per chat, so a poll that reports the same
+   * problem every second says it once. Keyed by the whole diagnosis, not by
+   * chat: a chat that breaks *differently* has something new to say.
+   */
+  private lastScrapeDiag = new Map<string, string>()
 
   constructor() {
     super(PLATFORM_META.whatsapp)
@@ -660,9 +749,34 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     })
   }
 
-  /** Fetch recent messages from the active or specified WhatsApp conversation. */
+  /**
+   * Fetch the conversation thread, including as much of its history as has been
+   * read back so far.
+   *
+   * Every early return here used to be a bare `[]`, and that is the worst
+   * possible answer for a reader: the controller treats an empty list as "no
+   * change" and re-serves its cache, so a scrape that never ran, a chat that was
+   * never open, and a conversation with nothing in it were all the same silent
+   * nothing. A message that does not arrive must say *why*, at least in the log,
+   * or there is nothing to act on.
+   */
   override async getChatMessages(chatId: string, limit = 35): Promise<ChatMessage[]> {
-    if (!(await this.isLoggedIn())) return []
+    if (!(await this.isLoggedIn())) {
+      // Warn, not debug: this is not a transient state to be filtered out of the
+      // log by default. A signed-out session produces an empty thread forever, and
+      // it is one of the few failures that looks exactly like "my messages are not
+      // showing up" while nothing else in the app reports anything wrong.
+      //
+      // Said once per run of being signed out, through the same de-duplicating map
+      // the scrape diagnosis uses — a poll that reports the same condition every
+      // second is a warning nobody reads — and a successful read replaces the
+      // signature, so signing back in and out again speaks up again.
+      if (this.lastScrapeDiag.get(chatId) !== 'not-signed-in') {
+        this.lastScrapeDiag.set(chatId, 'not-signed-in')
+        this.log.warn(`whatsapp: no messages read for ${chatId} — the account is not signed in`)
+      }
+      return []
+    }
 
     // The mini-chat polls this roughly once a second. A send is the one thing the
     // user is actually waiting on, so it gets the page to itself: stand down while
@@ -670,24 +784,61 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     // Returning empty is safe — the controller falls back to its message cache and
     // the popup keeps rendering exactly what it already had.
     await this.waitForSendIdle(3000)
-    if (this.isSending()) return []
+    if (this.isSending()) {
+      this.log.debug('whatsapp: no messages read — a send holds the page')
+      return []
+    }
 
     try {
       const open = await this.chatIsOpen(chatId)
       if (!open) {
         // Opening a chat drives the same search box a send needs; never race it.
-        if (this.isSending()) return []
+        if (this.isSending()) {
+          this.log.debug(`whatsapp: no messages read — send started while opening ${chatId}`)
+          return []
+        }
         await this.navigateToChat(chatId)
       }
-    } catch {
+    } catch (err) {
+      this.log.warn(`whatsapp: could not open ${chatId} to read its messages`, err)
       return []
     }
 
+    const scraped = await this.run<ScrapedMessage[]>(this.scrapeMessagesScript(chatId, limit), {
+      fallback: [] as ScrapedMessage[],
+      degradeOnError: false,
+      label: 'whatsapp: getChatMessages'
+    })
+
+    // Ask the page what it made of that pass. This is the only account of a read
+    // that came back empty or short — a bubble the parser ate, a guard that
+    // refused, a voice note whose audio never reached the DOM all leave no other
+    // trace — and it is what makes "my messages are not showing up" actionable
+    // instead of a report with nothing attached to it.
+    await this.reportScrapeDiag(chatId, scraped.length)
+
+    const live = this.attachCachedMedia(scraped)
+    if (scraped.length > 0) this.scheduleHistoryWalk(chatId)
+    return this.withHistory(chatId, live)
+  }
+
+  /**
+   * The in-page half of a message read, as source text.
+   *
+   * A method rather than an inline literal because the scroll-back walk re-runs
+   * exactly this: history is only useful if it is parsed the same way the live
+   * window is, down to the message ids — those are what let the two merge rather
+   * than duplicate — and two copies of a four-hundred-line parser is how they
+   * drift apart.
+   *
+   * `limit` bounds how many bubbles are parsed, not how many are on screen; the
+   * walk passes a much larger one so a step reads its whole window.
+   */
+  private scrapeMessagesScript(chatId: string, limit: number): string {
     const knownMedia = this.q([...this.mediaCache.keys()])
 
-    const scraped = await this.run<ScrapedMessage[]>(
-      `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
-       if (!main) return [];
+    return `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
+       if (!main) { window.__spScrapeDiag = { reason: 'no-conversation-pane' }; return []; }
 
        // Never scrape an unrelated open chat. This guard used to be a separate
        // host-side check immediately before the scrape — which left a window in
@@ -695,7 +846,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
        // check passed and *before* the read, returning another person's messages
        // as if they were this chat's. Asserting it inside the same script closes
        // that window and saves a round trip on every poll.
-       if (!(${OPEN_CHAT_EXPR(chatId)})) return [];
+       if (!(${OPEN_CHAT_EXPR(chatId)})) { window.__spScrapeDiag = { reason: 'another-chat-open', want: ${JSON.stringify(chatId)} }; return []; }
 
        // Helper to convert in-page blob / canvas images to base64 data URLs with DOM-level cache
        const imgToDataUrl = (img) => {
@@ -774,6 +925,35 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
          * which is what let settled bubbles flip left/right.
          */
         const occurrences = new Map();
+
+        /**
+         * Bubbles that yielded nothing readable, and why.
+         *
+         * Reported back through the page's own __spScrapeDiag global rather than
+         * swallowed, because a message that vanishes without a trace is
+         * indistinguishable from a message that never arrived — which is exactly
+         * how a whole category of inbound messages (documents, videos, locations,
+         * and any text whose selector has moved) stayed invisible with nothing to
+         * go on.
+         */
+        const dropped = [];
+
+        /**
+         * Voice notes whose audio could not be read.
+         *
+         * WhatsApp Web builds the blob source for a voice note lazily, so a note
+         * the user has never played may have no audio element at all — and the
+         * popup then falls back to driving WhatsApp's own play button, which is a
+         * different experience (no seeking, no speed, and it depends on that
+         * hidden view being able to make sound). That fallback is silent by
+         * design, which made "I cannot hear voice notes" impossible to tell apart
+         * from "the bytes were read and something downstream ate them". Counted
+         * here so the host can say which.
+         *
+         * (No backticks in this block: it is inside a template literal, where a
+         * backtick ends the string. Comments are not exempt.)
+         */
+        const voiceMiss = [];
 
         // Persisted on the page across polls: once a message's side is known with
         // confidence it is remembered, so bubbles can never flip left/right later.
@@ -982,24 +1162,29 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
                   audioDuration = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
                 }
               } catch (e) {}
+            }
 
-              if (!skipMedia && audioEl.src) {
-                if (fullId && typeof mediaStore[fullId] === 'string') {
-                  audioDataUrl = mediaStore[fullId];
-                } else {
-                  try {
-                    const resp = await fetch(audioEl.src);
-                    const blob = await resp.blob();
-                    audioDataUrl = await new Promise((resolve) => {
-                      const reader = new FileReader();
-                      reader.onloadend = () => resolve(reader.result);
-                      reader.onerror = () => resolve(undefined);
-                      reader.readAsDataURL(blob);
-                    });
-                    if (fullId && typeof audioDataUrl === 'string') mediaStore[fullId] = audioDataUrl;
-                  } catch (e) { /* blob fetch failed, skip */ }
-                }
-              }
+            // Bytes already captured for this note — by an earlier poll, or by
+            // playVoiceNote reading them out of the page while WhatsApp had the
+            // audio loaded. Deliberately checked *before* the <audio> element,
+            // and not nested inside it: WhatsApp builds a note's blob source
+            // lazily, so a note that has not been played has no <audio> at all,
+            // and gating the cache on one existing threw away the very bytes
+            // this is here to keep.
+            if (!skipMedia && fullId && typeof mediaStore[fullId] === 'string') {
+              audioDataUrl = mediaStore[fullId];
+            } else if (!skipMedia && audioEl && audioEl.src) {
+              try {
+                const resp = await fetch(audioEl.src);
+                const blob = await resp.blob();
+                audioDataUrl = await new Promise((resolve) => {
+                  const reader = new FileReader();
+                  reader.onloadend = () => resolve(reader.result);
+                  reader.onerror = () => resolve(undefined);
+                  reader.readAsDataURL(blob);
+                });
+                if (fullId && typeof audioDataUrl === 'string') mediaStore[fullId] = audioDataUrl;
+              } catch (e) { /* blob fetch failed, skip */ }
             }
 
             // 2. Fallback: find duration text near audio controls
@@ -1017,6 +1202,8 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
             }
 
             if (!audioDuration) audioDuration = '0:03';
+
+            if (!audioDataUrl) voiceMiss.push(fullId || 'no-id');
           }
 
           // Check for Images / Stickers (EXCLUDE voice notes, avatars, and icons)
@@ -1057,7 +1244,38 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
           } else if (isImage) {
             body = body || '📷 Photo';
           } else if (!body || body.length < 1) {
-            continue;
+            // Nothing classified this bubble and the cleaned text came back empty.
+            // This used to skip the bubble, which deleted the message from the thread
+            // with no trace anywhere — so a moved selector, a document, a video or
+            // a location pin all presented identically: as a message that never
+            // arrived. Try the bubble's own raw text first (a selector that has
+            // moved should cost formatting, not the message), then name the kind
+            // from whatever the bubble still advertises about itself.
+            const raw = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (raw) {
+              body = raw.slice(0, 2000);
+            } else {
+              const label = [
+                el.getAttribute('aria-label') || '',
+                ...Array.from(el.querySelectorAll('[aria-label], [data-icon], [data-testid]'))
+                  .slice(0, 16)
+                  .map((n) => [n.getAttribute('aria-label'), n.getAttribute('data-icon'), n.getAttribute('data-testid')].join(' '))
+              ].join(' ').toLowerCase();
+              const kind =
+                /document|\\.pdf|\\.docx?|\\.xlsx?|attachment/.test(label) ? '📄 Document'
+                : /video|\\.mp4|gif/.test(label) ? '🎬 Video'
+                : /live location|location|map/.test(label) ? '📍 Location'
+                : /contact|vcard/.test(label) ? '👤 Contact'
+                : /poll/.test(label) ? '📊 Poll'
+                : /deleted/.test(label) ? '🚫 Deleted message'
+                : /sticker/.test(label) ? '🏷️ Sticker'
+                : '';
+              if (!kind) {
+                dropped.push((fullId || 'no-id') + ':' + label.slice(0, 80));
+                continue;
+              }
+              body = kind;
+            }
           }
 
          // Check for Reactions
@@ -1156,19 +1374,213 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
        // shuffle same-minute messages differently on every poll.
        out.sort((a, b) => (a.order || 0) - (b.order || 0));
 
-       return out.slice(-${Math.max(1, limit)});`,
-      { fallback: [] as ScrapedMessage[], degradeOnError: false, label: 'whatsapp: getChatMessages' }
-    )
+       // What this pass actually did, for the host to read when a poll comes back
+       // empty or short. A bubble that yielded nothing is the one failure that
+       // leaves no other trace: it is gone from the result, and there is no error
+       // anywhere to say it existed.
+       window.__spScrapeDiag = {
+         reason: 'ok',
+         bubbles: rows.length,
+         parsed: out.length,
+         dropCount: dropped.length,
+         dropped: dropped.slice(0, 8),
+         voiceMissCount: voiceMiss.length,
+         voiceMiss: voiceMiss.slice(0, 8)
+       };
 
-    return this.attachCachedMedia(scraped)
+       return out.slice(-${Math.max(1, limit)});`
   }
 
   /**
-   * Put media back on the messages whose bytes were deliberately withheld, and
-   * learn the ones we just received. The popup sees an unchanged payload; the page
-   * and the IPC channel are spared re-encoding and re-sending the same base64
-   * blobs once a second, which is what left no headroom for a fast send.
+   * Say what the page made of a read, when there is something worth saying.
+   *
+   * Every other failure in this adapter announces itself — a throw, a degraded
+   * report, a `false` from a probe. A scrape that ran perfectly and matched
+   * nothing does not, and neither does a bubble the parser ate, so "the user is
+   * not seeing their messages" arrived with nothing attached to it. The scrape
+   * stamps `__spScrapeDiag` on every pass precisely so this can tell those apart,
+   * and the difference is the whole fix: a guard refusing says the wrong chat is
+   * open, `parsed: 0` out of `bubbles: 40` says the bubble parser is eating them,
+   * and a non-zero `voiceMiss` says the audio never made it into the DOM.
+   *
+   * Logged only when the picture changes, because this runs on a ~1s poll and a
+   * warning repeated every second is a warning nobody reads. The signature is
+   * the whole diagnosis, so a chat that stays broken stays quiet and one that
+   * breaks differently speaks up.
    */
+  private async reportScrapeDiag(chatId: string, read: number): Promise<void> {
+    const diag = await this.run<Record<string, unknown> | null>(
+      `return window.__spScrapeDiag || null;`,
+      { fallback: null, degradeOnError: false, timeoutMs: 3000, label: 'whatsapp: scrape diagnosis' }
+    )
+    if (!diag) {
+      // No stamp at all: the script never reached its own first line, so the
+      // round trip failed rather than the page being empty.
+      this.log.warn(`whatsapp: read of ${chatId} returned ${read} and the page was not reached`)
+      return
+    }
+
+    const refused = diag.reason !== 'ok'
+    const bubbles = Number(diag.bubbles) || 0
+    const parsed = Number(diag.parsed) || 0
+    const dropCount = Number(diag.dropCount) || 0
+    const voiceMiss = Number(diag.voiceMissCount) || 0
+
+    const signature = JSON.stringify(diag)
+    if (this.lastScrapeDiag.get(chatId) === signature) return
+    this.lastScrapeDiag.set(chatId, signature)
+
+    if (refused) {
+      this.log.warn(`whatsapp: read of ${chatId} refused by the page — ${signature}`)
+    } else if (bubbles > 0 && parsed < bubbles) {
+      this.log.warn(
+        `whatsapp: ${chatId} read ${parsed} of ${bubbles} bubbles ` +
+          `(${bubbles - parsed} lost, ${dropCount} named as unreadable) — ${signature}`
+      )
+    } else if (voiceMiss > 0) {
+      // Not a failure — the popup falls back to WhatsApp's own player — but it is
+      // the difference between the good tier and the tolerable one, and the only
+      // way to know it is happening at all.
+      this.log.info(
+        `whatsapp: ${chatId} has ${voiceMiss} voice note(s) with no audio in the page; ` +
+          `they will play through WhatsApp instead`
+      )
+    } else {
+      this.log.debug(`whatsapp: read ${parsed} messages from ${chatId}`)
+    }
+  }
+
+  /**
+   * Fold the history read back so far in front of this poll's live window.
+   *
+   * Merged by message id, and the live window wins: those ids come from
+   * WhatsApp's own `data-id`, so a message the walk found and the live read found
+   * again is one message, and the live copy is the one carrying the current
+   * status tick.
+   */
+  private withHistory(chatId: string, live: ChatMessage[]): ChatMessage[] {
+    const older = this.historyCache.get(chatId)
+    if (!older || older.length === 0) return live
+    const liveIds = new Set(live.map((message) => message.id))
+    const carried = older.filter((message) => !liveIds.has(message.id))
+    if (carried.length === 0) return live
+    return [...carried, ...live]
+  }
+
+  /**
+   * Start reading a chat's history back, once, in the background.
+   *
+   * Deliberately not awaited by the read that triggers it. The walk takes
+   * seconds and scrolls the user's own thread, and the caller is a poll that has
+   * to answer in milliseconds — so the live window is returned immediately and
+   * history appears through {@link withHistory} on a later poll. That also means
+   * the walk can never be the reason a first paint is late.
+   */
+  private scheduleHistoryWalk(chatId: string): void {
+    if (this.historyWalked.has(chatId) || this.historyWalk) return
+    this.historyWalked.add(chatId)
+    this.historyWalk = this.walkHistory(chatId)
+      .catch((err) => {
+        this.log.debug('whatsapp: history walk failed', err)
+      })
+      .finally(() => {
+        this.historyWalk = null
+      })
+  }
+
+  /**
+   * Scroll the thread back, reading each window on the way, until it runs out or
+   * the budget does.
+   *
+   * `historyWalked` is released on every early exit that produced no history, so
+   * a walk that stood down for a send gets its chance on a later poll rather than
+   * being lost for the rest of the session.
+   */
+  private async walkHistory(chatId: string): Promise<void> {
+    // A walk scrolls the thread the user is typing into. Yield to a send in
+    // flight exactly as the chat-list walk does, and hand back if one starts.
+    await this.waitForSendIdle(1500)
+    if (this.isSending()) {
+      this.historyWalked.delete(chatId)
+      return
+    }
+
+    const seen = new Set<string>()
+    /** One batch per step, newest window first; reversed at the end. */
+    const batches: ChatMessage[][] = []
+    let idleSteps = 0
+    const deadline = Date.now() + HISTORY_WALK_TIMEOUT_MS
+
+    try {
+      for (;;) {
+        if (this.isSending()) break
+        if (Date.now() > deadline) break
+
+        const step = await this.run<ScrollBackStep | null>(
+          IN_PAGE_SCROLL_BACK_STEP(
+            CHAT_SCROLL_ROOTS,
+            MESSAGE_ROWS,
+            this.scrapeMessagesScript(chatId, HISTORY_STEP_WINDOW),
+            CHAT_WALK_SETTLE_MS
+          ),
+          { fallback: null, degradeOnError: false, timeoutMs: 9000, label: 'whatsapp: history step' }
+        )
+        if (!step || !Array.isArray(step.rows)) break
+
+        const batch: ChatMessage[] = []
+        for (const message of this.attachCachedMedia(step.rows as ScrapedMessage[])) {
+          if (!message.id || seen.has(message.id)) continue
+          seen.add(message.id)
+          batch.push(message)
+        }
+
+        if (batch.length > 0) {
+          batches.push(batch)
+          idleSteps = 0
+          this.historyCache.set(chatId, this.flattenHistory(batches))
+        } else {
+          idleSteps += 1
+        }
+
+        if (seen.size >= HISTORY_MAX_MESSAGES) break
+        if (idleSteps >= HISTORY_IDLE_STEPS) break
+        // Parked at the top with nothing prepended: the thread has no more.
+        if (step.atTop && batch.length === 0) break
+      }
+    } finally {
+      // The walk has been driving the user's own conversation. Leaving it scrolled
+      // up into last month, in a window they may be looking at, is a visible bug
+      // rather than a tidy-up detail — the same reason the chat-list walk restores
+      // its offset.
+      await this.run<void>(IN_PAGE_SCROLL_BOTTOM(CHAT_SCROLL_ROOTS), {
+        fallback: undefined,
+        degradeOnError: false,
+        label: 'whatsapp: history restore'
+      })
+    }
+
+    if (batches.length === 0) {
+      this.historyWalked.delete(chatId)
+      this.log.debug(`whatsapp: no history read back for ${chatId}`)
+    } else {
+      this.log.info(`whatsapp: read ${seen.size} messages back for ${chatId}`)
+    }
+  }
+
+  /**
+   * Steps are gathered newest-window-first and each window is already in reading
+   * order, so the thread is the batches reversed. Trimmed from the front, which
+   * drops the *oldest* messages and keeps the cap from ever cutting a window the
+   * user is looking at.
+   */
+  private flattenHistory(batches: readonly ChatMessage[][]): ChatMessage[] {
+    const ordered = batches.slice().reverse().flat()
+    return ordered.length > HISTORY_MAX_MESSAGES
+      ? ordered.slice(ordered.length - HISTORY_MAX_MESSAGES)
+      : ordered
+  }
+
+
   private attachCachedMedia(rows: ScrapedMessage[]): ChatMessage[] {
     if (!Array.isArray(rows)) return []
     return rows.map((row) => {
@@ -1296,6 +1708,12 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       await this.resetSearch()
 
       if (!opened) {
+        // Say what the header actually showed, because this failure has two
+        // causes that are indistinguishable from the sentence alone: the click
+        // opened nothing, or it opened the right chat under a title this cannot
+        // read. One is a click problem and the other is a selector problem, and
+        // the fix for each is in a different place.
+        this.log.warn(`whatsapp: ${await this.describeHeader()}`)
         throw new Error(`WhatsApp: opened chat did not match target "${chatId}"`)
       }
     }
@@ -1551,7 +1969,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
   async playVoiceNote(chatId: string, messageId?: string, _text?: string): Promise<boolean> {
     return this.withSendPriority(async () => {
       await this.navigateToChat(chatId)
-      return this.run<boolean>(
+      const started = await this.run<boolean>(
         // Playback is scoped to the message the user actually tapped. The old
         // version fell back to *the last play button in the thread* whenever the
         // id lookup came up empty, which either plays nothing (the common case —
@@ -1576,7 +1994,74 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
          return true;`,
         { fallback: false, degradeOnError: false, label: 'whatsapp: play voice note' }
       )
+
+      if (!started) return false
+
+      // Having pressed WhatsApp's own play control, its page is now holding the
+      // audio this note was hiding. Read the bytes out while they exist and
+      // remember them, so every later tap is a real player — seekable, and
+      // repeatable with the network out — instead of a remote control for a
+      // view the user cannot see. Best-effort: the note is playing either way,
+      // and failing to capture is not a failed play.
+      if (messageId) await this.captureVoiceNoteAudio(messageId)
+      return true
     })
+  }
+
+  /**
+   * Read a voice note's bytes out of WhatsApp's page and keep them.
+   *
+   * WhatsApp Web builds a note's blob source lazily, which is the whole reason
+   * a received voice note could not be played from inside SyncPaws: an unplayed
+   * note has no audio in the DOM to read, so the popup had nothing to play and
+   * fell back to clicking WhatsApp's own button in a view the user never sees.
+   * The bytes only exist for as long as that playback does, so they are taken
+   * now and handed to {@link mediaCache}, which is what `attachCachedMedia`
+   * serves from on every subsequent read.
+   *
+   * Written into the page's own `__spMedia` store as well as the host cache:
+   * that is the store the scraper consults, so storing here means an ordinary
+   * poll picks this note up even when WhatsApp has since torn the <audio> down.
+   */
+  private async captureVoiceNoteAudio(messageId: string): Promise<void> {
+    if (this.mediaCache.has(messageId)) return
+    try {
+      const dataUrl = await this.run<string | null>(
+        `const id = ${this.q(messageId)};
+         const anchor = document.querySelector('[data-id="' + id + '"]');
+         const scope = anchor || document.querySelector('#main');
+         if (!scope) return null;
+         // The source is attached a beat after the play control is pressed.
+         const audio = await waitUntil(() => {
+           const a = scope.querySelector('audio');
+           return a && (a.currentSrc || a.src) ? a : null;
+         }, 5000, 120);
+         if (!audio) return null;
+         try {
+           const resp = await fetch(audio.currentSrc || audio.src);
+           const blob = await resp.blob();
+           const url = await new Promise((resolve) => {
+             const reader = new FileReader();
+             reader.onloadend = () => resolve(reader.result);
+             reader.onerror = () => resolve(null);
+             reader.readAsDataURL(blob);
+           });
+           if (typeof url !== 'string' || url.length === 0) return null;
+           window.__spMedia = window.__spMedia || {};
+           window.__spMedia[id] = url;
+           return url;
+         } catch (e) { return null; }`,
+        { fallback: null, degradeOnError: false, timeoutMs: 9000, label: 'whatsapp: capture voice note' }
+      )
+      if (!dataUrl) {
+        this.log.debug(`whatsapp: no audio to capture for ${messageId} yet`)
+        return
+      }
+      this.rememberMedia(messageId, dataUrl)
+      this.log.info(`whatsapp: captured the audio for a voice note; it plays locally from now on`)
+    } catch (err) {
+      this.log.debug('whatsapp: capturing a voice note failed', err)
+    }
   }
 
   // --- helpers -------------------------------------------------------------
@@ -1586,9 +2071,41 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     super.dispose()
   }
 
+  /**
+   * What the conversation header is actually showing, for a failed open check.
+   *
+   * The open check answers yes or no about a name, and "no" is the same word
+   * whether the click opened nothing or opened the right chat under a title it
+   * could not read. This is the missing half of that answer: the header's own
+   * title attributes, its text, and how many bubbles the pane is holding — which
+   * together say which of the two happened, and whether there was anything to
+   * read at all.
+   */
+  private async describeHeader(): Promise<string> {
+    return await this.run<string>(
+      `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]');
+       if (!main) return 'open check failed and there is no conversation pane at all (#main is missing)';
+       const header = main.querySelector('header');
+       if (!header) return 'open check failed and the conversation pane has no header';
+       const titled = Array.from(header.querySelectorAll('[title]'))
+         .map((el) => (el.getAttribute('title') || '').trim())
+         .filter(Boolean)
+         .slice(0, 6);
+       const bubbles = main.querySelectorAll('div.message-in, div.message-out').length;
+       return 'open check failed - header titles ' + JSON.stringify(titled) +
+         ', header text ' + JSON.stringify(text(header).slice(0, 80)) +
+         ', ' + bubbles + ' bubbles in the pane';`,
+      {
+        fallback: 'open check failed and the header could not be read',
+        degradeOnError: false,
+        timeoutMs: 4000,
+        label: 'whatsapp: describe header'
+      }
+    )
+  }
+
   /** Is the conversation currently mounted in `#main` the one named `chatId`? */
-  private async chatIsOpen(chatId: string): Promise<boolean> {
-    return this.run<boolean>(`return Boolean(${OPEN_CHAT_EXPR(chatId)});`, {
+  private async chatIsOpen(chatId: string): Promise<boolean> {    return this.run<boolean>(`return Boolean(${OPEN_CHAT_EXPR(chatId)});`, {
       fallback: false,
       degradeOnError: false,
       label: 'whatsapp: chat open?'

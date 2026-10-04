@@ -131,4 +131,30 @@
   .sp-scroll::-webkit-scrollbar-track {
     background: transparent;
   }
+
+  /**
+   * The same scrollbar treatment for a box that scrolls the *other* way.
+   *
+   * `.sp-scroll` pins `overflow-x` to `hidden`, which is right for the vertical
+   * panes it was written for and wrong for the one place it is not: a code
+   * block. A fenced block's lines are as long as the model made them, and with
+   * nothing to scroll the ends are unreachable — which is what "the code gets
+   * cut off halfway" is. Same colours, horizontal axis left scrollable.
+   */
+  .sp-scroll-x {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--sp-line)) transparent;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .sp-scroll-x::-webkit-scrollbar {
+    height: 6px;
+  }
+  .sp-scroll-x::-webkit-scrollbar-thumb {
+    background-color: rgb(var(--sp-line));
+    border-radius: 9999px;
+  }
+  .sp-scroll-x::-webkit-scrollbar-track {
+    background: transparent;
+  }
 }

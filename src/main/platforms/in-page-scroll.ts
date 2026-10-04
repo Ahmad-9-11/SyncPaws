@@ -109,3 +109,84 @@ export const IN_PAGE_SCROLL_RESTORE = (roots: readonly string[], top: number): s
   const scroller = spScroller(${JSON.stringify(roots)});
   if (scroller) scroller.scrollTop = ${Math.max(0, Math.floor(top))};
   return true;`
+
+/** Result of one backward step through a message thread. */
+export interface ScrollBackStep {
+  /** Everything currently mounted, read by `rowsScript`. */
+  rows: unknown[]
+  /** True when the client had nothing older left to prepend. */
+  atTop: boolean
+  /** True when this step produced a different window of rows. */
+  changed: boolean
+  /** The offset before this step, so a walk can report where it started. */
+  top: number
+}
+
+/**
+ * One step *backwards* through a thread, for reading history rather than
+ * contacts.
+ *
+ * The same measurement finds the scroller as {@link IN_PAGE_SCROLL_STEP} uses —
+ * which node carries the overflow has changed across client versions, so it is
+ * found by measuring rather than by selector — but the direction, and the way
+ * "there is more" is decided, are both different enough to need their own
+ * definition.
+ *
+ * Three things about scrolling *up* through a chat, all of which this encodes:
+ *
+ *  - The client prepends the next batch of older messages in response to a
+ *    scroll *event*, and then restores the reader's place by pushing `scrollTop`
+ *    back down. So the offset is not the cursor — a thread parked at 0 still has
+ *    history behind it — and a step that only looks at `scrollTop` concludes the
+ *    thread is finished when it has barely started. Progress is therefore
+ *    measured by which rows are mounted, the same signal the chat-list walk uses
+ *    and for the same reason.
+ *  - For the same reason the offset is re-assigned *and* a scroll event
+ *    dispatched even when it cannot move. Assigning a value the element already
+ *    holds emits nothing, so a thread sitting at 0 would never ask for more.
+ *  - `atTop` is only reported once the offset is at 0 *and* the client had
+ *    nothing to prepend. Either alone is a lie: at 0 with more coming is the
+ *    normal state midway through a walk.
+ */
+export const IN_PAGE_SCROLL_BACK_STEP = (
+  roots: readonly string[],
+  rowSelector: string,
+  rowsScript: string,
+  settleMs: number
+): string => /* js */ `
+  ${SCROLLER_FINDER}
+  const sel = ${JSON.stringify(rowSelector)};
+  const spRowSignature = () => $$(sel).map((el) => (el.textContent || '').slice(0, 24)).join('|');
+
+  const found = (() => { ${rowsScript} })();
+  const scroller = spScroller(${JSON.stringify(roots)});
+  if (!scroller) return { rows: found, atTop: true, changed: false, top: 0 };
+
+  const before = spRowSignature();
+  const top = scroller.scrollTop;
+  // A viewport less a small overlap, so a row straddling the boundary is read on
+  // both sides of it rather than on neither.
+  if (top > 1) scroller.scrollTop = Math.max(0, top - Math.max(1, scroller.clientHeight - 24));
+  scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+
+  const changed = Boolean(await waitUntil(() => spRowSignature() !== before, ${settleMs}, 30));
+  await sleep(40);
+  return {
+    rows: found,
+    atTop: top <= 1 && !changed,
+    changed,
+    top
+  };`
+
+/**
+ * Put the thread back at the newest message.
+ *
+ * A history walk leaves the user's own conversation scrolled up into last
+ * month, in the window they may be looking at. Restoring the bottom is part of
+ * the walk, not a courtesy after it.
+ */
+export const IN_PAGE_SCROLL_BOTTOM = (roots: readonly string[]): string => /* js */ `
+  ${SCROLLER_FINDER}
+  const scroller = spScroller(${JSON.stringify(roots)});
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  return true;`

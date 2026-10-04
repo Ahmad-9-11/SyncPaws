@@ -328,7 +328,19 @@ export function registerAiIpc(deps: AiIpcDeps): void {
             // whenever it changes, so the latest is always the complete one.
             files = event.files
           } else if (event.type === 'done') {
-            if (!fullResponse && event.content) {
+            /**
+             * The reader's own copy of the answer is authoritative, and it can be
+             * longer than the deltas added up to.
+             *
+             * When a provider re-renders a turn from a different base mid-stream
+             * — a markdown pass restructuring it, a code block completing — the
+             * reader restates the whole answer and emits no delta for it, because
+             * it is not an extension of what was already sent. Accumulating the
+             * deltas alone therefore stores an answer with that chunk missing,
+             * which is what a reply arriving with its code block half-written
+             * was.
+             */
+            if (event.content && event.content.length > fullResponse.length) {
               fullResponse = event.content
             }
           }

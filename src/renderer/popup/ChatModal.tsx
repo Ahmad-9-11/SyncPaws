@@ -6,7 +6,7 @@
  * workflow (click reply -> quoted draft bar -> contextual dispatch), interactive
  * voice notes with soundwave visualizers, quick reactions, and drag support.
  */
-import { useCallback, useEffect, useRef, useState, useMemo, type MouseEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, type MouseEvent } from 'react'
 import type { ChatMessage, PlatformId, QuotedMessage, SearchResult } from '@shared/types'
 import { Avatar } from '../shared/Avatar'
 import { PlatformIcon } from '../shared/PlatformIcon'
@@ -337,6 +337,10 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
   const isMountedRef = useRef(true)
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevCountRef = useRef(initialCached.length)
+  /** First message id last rendered, so prepended history is distinguishable. */
+  const firstMsgIdRef = useRef<string | undefined>(messages[0]?.id)
+  /** Feed height before the last render, to measure what was added above. */
+  const prevScrollHeightRef = useRef(0)
   /** True while the feed is parked at (or within 120px of) the newest message. */
   const isAtBottomRef = useRef(true)
   /** Ignore scroll events emitted while our own smooth scroll is still travelling. */
@@ -611,6 +615,37 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
     if (!grew && !tailChanged) return
     if (isAtBottomRef.current) scrollToBottom(true)
   }, [messages, scrollToBottom])
+
+  /**
+   * Keep a reader who has scrolled up on the message they were reading when
+   * older history is prepended above them.
+   *
+   * The adapter reads a chat's history back in batches over several seconds, and
+   * each batch arrives as messages *in front of* what is already on screen. A
+   * user parked at the bottom never notices — the effect above re-anchors them —
+   * but one who has scrolled up would have the thread jump under them once per
+   * batch. The height the new content added is exactly how far their view has to
+   * move to stay on the same message.
+   *
+   * Keyed on the *first* id rather than on the list growing, because the two
+   * cases need opposite treatment: an appended message also grows the list, and
+   * there the browser is already doing the right thing by leaving `scrollTop`
+   * alone.
+   */
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current
+    const firstId = messages[0]?.id
+    const prepended = firstId !== undefined && firstId !== firstMsgIdRef.current
+    firstMsgIdRef.current = firstId
+
+    if (!el) return
+    const previousHeight = prevScrollHeightRef.current
+    prevScrollHeightRef.current = el.scrollHeight
+
+    if (!prepended || isAtBottomRef.current || previousHeight === 0) return
+    const addedAbove = el.scrollHeight - previousHeight
+    if (addedAbove > 0) el.scrollTop += addedAbove
+  }, [messages])
 
   useEffect(() => {
     isMountedRef.current = true

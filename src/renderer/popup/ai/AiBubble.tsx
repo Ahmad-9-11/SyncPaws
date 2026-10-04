@@ -341,7 +341,13 @@ function CodeBlock({
           )}
         </button>
       </div>
-      <pre className="sp-scroll overflow-x-auto p-3 font-mono text-[11.5px] leading-relaxed select-text">
+      {/*
+        `sp-scroll-x`, not `sp-scroll`: the latter pins overflow-x to hidden for
+        the vertical panes it was written for, and on a code block that silently
+        clipped every line longer than the bubble — with no scrollbar to reveal
+        it, the tail of the code simply was not there.
+      */}
+      <pre className="sp-scroll-x p-3 font-mono text-[11.5px] leading-relaxed select-text">
         <code>{open ? code.replace(/\s+$/, '') : code.trim()}</code>
       </pre>
     </div>

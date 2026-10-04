@@ -768,7 +768,18 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     opts: { fallback: T; timeoutMs?: number; degradeOnError?: boolean; label?: string }
   ): Promise<T> {
     const surface = this.surface
-    if (!surface || !surface.isReady()) return opts.fallback
+    // Bailing here used to be silent, which made it the one failure with no
+    // trace anywhere: every read came back as the fallback (an empty message
+    // list, an `unknown` login state, a `false` from a probe) and nothing at
+    // all was written to the log, so "SyncPaws shows me no messages" and "the
+    // page genuinely has none" were indistinguishable from the outside. Say it.
+    if (!surface || !surface.isReady()) {
+      this.log.warn(
+        `${opts.label ?? 'script'}: no usable view for this platform ` +
+          `(surface=${surface ? 'present' : 'missing'}${surface ? `, ready=${String(surface.isReady())}` : ''})`
+      )
+      return opts.fallback
+    }
     const code = `(async () => {${IN_PAGE_PRELUDE}\n${body}\n})()`
     try {
       const result = await this.withTimeout(

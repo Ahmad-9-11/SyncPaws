@@ -2,17 +2,23 @@
  * Verifies the WhatsApp in-page scrape script survives template-literal expansion:
  * that it parses as JS, and that its time regexes still contain real \d / \s classes
  * (a single backslash inside a template literal is silently dropped).
+ *
+ * The script itself lives in `scrapeMessagesScript` rather than inline in the
+ * read, because the history scroll-back walk re-runs exactly the same parse. It
+ * is located by that method name, not by "the first backtick after the read" —
+ * which is how this found a doc comment the moment the parse moved.
  */
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
 const src = readFileSync('src/main/platforms/whatsapp.ts', 'utf8')
 
-// Isolate the getChatMessages run() template literal.
-const methodStart = src.indexOf('override async getChatMessages(')
-if (methodStart < 0) throw new Error('getChatMessages not found')
-const runStart = src.indexOf('this.run<', methodStart)
-const tickStart = src.indexOf('`', runStart)
+// Isolate the scrape script's template literal.
+const methodStart = src.indexOf('private scrapeMessagesScript(')
+if (methodStart < 0) throw new Error('scrapeMessagesScript not found')
+const returnStart = src.indexOf('return `', methodStart)
+if (returnStart < 0) throw new Error('scrapeMessagesScript does not return a template literal')
+const tickStart = src.indexOf('`', returnStart)
 let i = tickStart + 1
 let depth = 0
 for (; i < src.length; i++) {

@@ -9,7 +9,11 @@ import type { ProviderDefinition } from '../types'
 
 export const CLAUDE_DEFINITION: ProviderDefinition = {
   providerId: 'claude',
-  version: '1.1.0',
+  // 1.2.0: the assistant-turn selector list was shadowed by an entry that matched
+  // a stable element, which pinned the turn count and failed every send. The
+  // bundled definition outweighs any installed update of an older version, so
+  // bumping this is also what retires a cached 1.1.0.
+  version: '1.2.0',
   schemaVersion: 1,
   urls: {
     home: 'https://claude.ai/new',
@@ -33,11 +37,28 @@ export const CLAUDE_DEFINITION: ProviderDefinition = {
       'button[aria-label*="Send"]',
       'fieldset button:last-of-type'
     ],
+    /**
+     * Order here is load-bearing, not cosmetic: `__sp.pickAll` returns the matches
+     * of the *first selector that matches anything*, so any entry that matches a
+     * stable piece of the page shadows every entry below it.
+     *
+     * That is exactly what this list used to do. It carried ChatGPT's
+     * `data-message-author-role` (which cannot match claude.ai at all) and an
+     * undocumented `div.font-claude-message` ahead of the real class. The moment
+     * that third entry matched anything — and it matches something that does not
+     * change when a reply arrives — the correct selector below it was never
+     * consulted, the turn count stayed pinned at its baseline forever, and every
+     * Claude send ended in "Claude did not respond" after the full 45s budget.
+     *
+     * So: the assistant turn body first, then the streaming wrapper (which is
+     * present for the whole life of a response — mid-stream *and* after it
+     * settles — making it the honest fallback), then the markdown body as a last
+     * resort. Nothing ambiguous is allowed ahead of the real answer.
+     */
     assistantMessage: [
-      'div[data-testid="assistant-message"]',
-      'div[data-message-author-role="assistant"]',
-      'div.font-claude-message',
+      '.font-claude-response',
       'div.font-claude-response',
+      '[data-is-streaming]',
       'div.standard-markdown'
     ],
     loggedIn: [

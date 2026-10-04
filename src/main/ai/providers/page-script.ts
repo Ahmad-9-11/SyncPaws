@@ -300,23 +300,46 @@ export interface ReplySnapshot {
 }
 
 /**
- * Read the assistant turn at `index` along with the generating state, in one
- * round trip.
+ * Read the newest assistant turn along with the generating state, in one round
+ * trip.
  *
  * Streaming is implemented by calling this repeatedly and diffing `text`: the
  * provider's own UI is the source of truth, so SyncPaws never needs to reverse
  * engineer a private streaming endpoint.
+ *
+ * `count` is reported so the caller can tell "the thread grew" from "the newest
+ * turn changed", but it is deliberately *not* how the turn is addressed — see
+ * the note on `targetIndex` below, which is the fix for a reply that timed out
+ * as missing on one run and was replayed from an earlier answer on the next.
  */
 export function readReplyScript(
   assistantSelectors: string[],
   generatingSelectors: string[],
   stopSelectors: string[],
-  index: number,
   turnCompleteSelectors: string[] = []
 ): string {
   return snippet(`
     const turns = __sp.pickAll(${json(assistantSelectors)});
-    const target = turns[${index}] || null;
+
+    /**
+     * The turn being read is the NEWEST one, never an index into the list.
+     *
+     * Counting used to address it — the caller captured how many turns existed
+     * before sending and read that slot afterwards — and on a front-end that
+     * virtualises its thread that is wrong in both directions at once. A turn
+     * scrolled out of the render window is not in \`turns\` at all, so the list
+     * can come back *shorter* than the baseline (the count never exceeds it, and
+     * a reply that is sitting on screen times out as "did not respond"), or the
+     * baseline can be captured *long* (and the slot lands on an older answer,
+     * which is then replayed as though it were the new one).
+     *
+     * The newest turn is the one thing a virtualised list always keeps rendered,
+     * so it is the only slot that means the same thing before and after a send.
+     * Who counts as "new" is then decided by the caller, from the content it
+     * recorded before sending rather than from a position.
+     */
+    const targetIndex = turns.length ? turns.length - 1 : 0;
+    const target = turns.length ? turns[targetIndex] : null;
     const generating =
       Boolean(__sp.pick(${json(generatingSelectors)})) ||
       Boolean(__sp.pick(${json(stopSelectors)}));
@@ -341,13 +364,13 @@ export function readReplyScript(
      * provider produce the bytes. Nothing is clicked here — reading a turn must
      * stay free of side effects.
      *
-     * Citation and source links are deliberately not files: they carry no
-     * download attribute and no path extension, which is what the extension test
-     * below filters out.
+     * Citation and source links are deliberately not files. What separates the
+     * two is not the URL — a citation to a PDF and a generated CSV are spelled
+     * identically — but whether the page marks the link as a download. See
+     * {@link isDownload} below.
      */
     const filesOf = (root) => {
       if (!root) return [];
-      const EXT = /\\.(csv|tsv|txt|md|json|jsonl|xml|ya?ml|pdf|zip|gz|png|jpe?g|webp|gif|svg|mp3|wav|ogg|m4a|mp4|webm|mov|xlsx?|docx?|pptx?|py|js|mjs|ts|tsx|jsx|java|cc|cpp|h|cs|go|rs|rb|php|swift|kt|sql|sh|ps1|html?|css|ipynb)$/i;
       const base = (u) => {
         try { return decodeURIComponent(String(u || '').split(/[?#]/)[0].split('/').pop() || ''); } catch (e) { return ''; }
       };
@@ -368,7 +391,27 @@ export function readReplyScript(
         const label = (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '').trim();
         const isLink = el.tagName === 'A' && !!href;
 
-        if (isLink && (el.hasAttribute('download') || /^(blob:|data:)/.test(href) || EXT.test(base(href)))) {
+        /**
+         * Marked as a download by the page itself, or served from memory.
+         *
+         * This used to accept any link whose basename ended in a file-ish
+         * extension, and that arm is deleted on purpose. It is what a reply
+         * arriving as "a box with no text or anything" was made of: a citation
+         * to a PDF, a paper or a dataset looks exactly like a generated file
+         * from the URL alone, so ordinary source links became download chips —
+         * and a bubble whose turn "offers files" renders those chips beside a
+         * body that was never the answer.
+         *
+         * A real attachment says so itself: a download attribute on the anchor,
+         * or a blob:/data: href, which is what a file generated in the page
+         * looks like. A citation does neither.
+         *
+         * (No backticks in this block: it is inside a template literal, where a
+         * backtick ends the string. Comments are not exempt.)
+         */
+        const isDownload = isLink && (el.hasAttribute('download') || /^(blob:|data:)/.test(href));
+
+        if (isDownload) {
           // A bare "Download" label names the button, not the file — better to
           // fall back to the URL's own basename than to offer to save "Download".
           const named = el.getAttribute('download') || label;
@@ -384,7 +427,7 @@ export function readReplyScript(
       // after the thread has grown.
       let next = 0;
       for (const file of out) {
-        if (file.url === 'sp:control') file.url = 'sp:control:${index}:' + (next++);
+        if (file.url === 'sp:control') file.url = 'sp:control:' + targetIndex + ':' + (next++);
       }
       return out.slice(0, 6);
     };
@@ -402,6 +445,78 @@ export function readReplyScript(
 /** Count the assistant turns currently rendered. */
 export function countRepliesScript(assistantSelectors: string[]): string {
   return snippet(`return __sp.pickAll(${json(assistantSelectors)}).length;`)
+}
+
+/** What the provider's page looked like at the moment a turn produced nothing. */
+export interface NoReplyDiagnosis {
+  /** The page we were actually on — a login detour or a redirect shows up here. */
+  url: string
+  /** What is still sitting in the composer. Non-empty means the prompt never left. */
+  composerText: string
+  /** Whether the page says it is still working. */
+  generating: boolean
+  /** Whether the stop control is showing — the same fact from the other direction. */
+  stopShowing: boolean
+  /** Every assistant-turn selector, and how many nodes it matches, visible and total. */
+  turns: Array<{ selector: string; matched: number; visible: number }>
+  /** Tail of the page's own text, which catches an error banner we do not parse. */
+  excerpt: string
+}
+
+/**
+ * Explain a turn that produced no reply, from the page itself.
+ *
+ * "Did not respond" is the honest thing to tell a user but a useless thing to
+ * tell an engineer: it is what this driver reports for half a dozen unrelated
+ * situations, and the difference between them is the whole fix. A prompt still
+ * sitting in the composer means the submit never landed; a stop button showing
+ * means the provider is answering and our reader cannot see it; a login URL means
+ * a navigation took the page away mid-turn. Rather than send someone back to the
+ * page to find out, the page is asked once, here.
+ *
+ * Reports *every* candidate selector separately rather than the one that won,
+ * because when a reply has arrived and nothing matched, the useful fact is which
+ * of the provider's shapes is still there and which has gone — that is the whole
+ * content of an integration update.
+ *
+ * The excerpt is the tail rather than the head: in a chat the newest content is
+ * at the bottom, and an error the provider renders in place is exactly that.
+ */
+export function diagnoseNoReplyScript(
+  composerSelectors: string[],
+  assistantSelectors: string[],
+  generatingSelectors: string[],
+  stopSelectors: string[]
+): string {
+  return snippet(`
+    const composer = __sp.pick(${json(composerSelectors)});
+    const composerText = composer
+      ? String(composer.value != null ? composer.value : (composer.innerText || '')).trim()
+      : '';
+
+    const turns = ${json(assistantSelectors)}.map((selector) => {
+      let nodes = [];
+      try { nodes = Array.from(document.querySelectorAll(selector)); }
+      catch (e) { return { selector, matched: -1, visible: -1 }; }
+      return {
+        selector,
+        matched: nodes.length,
+        visible: nodes.filter((node) => __sp.visible(node)).length
+      };
+    });
+
+    const main = document.querySelector('main') || document.querySelector('#main') || document.body;
+    const excerpt = main ? String(main.innerText || '').replace(/\\s+/g, ' ').trim() : '';
+
+    return {
+      url: location.href,
+      composerText: composerText.slice(0, 120),
+      generating: Boolean(__sp.pick(${json(generatingSelectors)})),
+      stopShowing: Boolean(__sp.pick(${json(stopSelectors)})),
+      turns,
+      excerpt: excerpt.slice(-400)
+    };
+  `)
 }
 
 /** The outcome of resolving one attachment against the provider's page. */

@@ -36,7 +36,7 @@ import type { AiSessionHost, AiSurface } from '@main/ai/session/ai-session-host'
 import { renderContextPackage } from '@main/ai/ContextBuilder'
 import {
   clickStopScript,
-  countRepliesScript,
+  diagnoseNoReplyScript,
   downloadFileScript,
   focusComposerScript,
   isPageFailure,
@@ -47,6 +47,7 @@ import {
   readComposerScript,
   readReplyScript,
   type ComposerInfo,
+  type NoReplyDiagnosis,
   type PageLoginState,
   type ReplySnapshot
 } from './page-script'
@@ -414,15 +415,16 @@ export abstract class BaseWebSessionProvider implements AIProvider {
       await this.assertUsable(surface)
 
       const prompt = this.renderPrompt(req)
-      const baseline = await this.countReplies(surface)
+      const baseline = await this.readSnapshot(surface)
 
       await this.fillComposer(surface, prompt)
       await this.submit(surface)
+      await this.ensureSubmitted(surface, prompt, baseline)
 
       const conversationId = await this.captureConversationId(surface, req.externalConversationId)
       if (conversationId) yield { type: 'conversation', externalConversationId: conversationId }
 
-      const content = yield* this.readReply(surface, baseline, req.signal)
+      const content = yield* this.readReply(surface, baseline, prompt, req.signal)
       yield { type: 'done', content }
     } catch (err) {
       throw toProviderError(err, this.id)
@@ -630,11 +632,38 @@ export abstract class BaseWebSessionProvider implements AIProvider {
     }
   }
 
-  private async countReplies(surface: AiSurface): Promise<number> {
-    return this.evalPage<number>(
+  /**
+   * Read the thread's assistant turns as they stand, to compare against later.
+   *
+   * Returns the whole snapshot rather than a count on purpose. Counting was how
+   * "has the reply arrived yet" used to be answered — capture the number of
+   * turns, then wait for it to go up — and it is the wrong question to ask of a
+   * front-end that virtualises its thread. A turn scrolled out of the render
+   * window leaves the DOM entirely, so the number can fall as easily as it
+   * rises: the count never exceeded the baseline, a reply sitting on screen
+   * timed out as "did not respond", and on the next attempt the baseline was
+   * captured short so the reader landed on an *older* answer and replayed it as
+   * though it were new. Both of those were reported, from one cause.
+   *
+   * What is actually wanted is the newest turn's *content*, which is the one
+   * thing a virtualised list guarantees is rendered.
+   */
+  private async readSnapshot(surface: AiSurface): Promise<ReplySnapshot> {
+    const snapshot = await this.evalPage<ReplySnapshot>(
       surface,
-      countRepliesScript(this.definition.selectors.assistantMessage),
-      'reply-count'
+      this.replyReadScript(),
+      'reply-baseline'
+    )
+    return snapshot ?? { count: 0, text: null, generating: false, complete: null, files: [] }
+  }
+
+  /** The reply-reader snippet, built from this provider's selectors. */
+  private replyReadScript(): string {
+    return readReplyScript(
+      this.definition.selectors.assistantMessage,
+      this.definition.selectors.generating,
+      this.definition.selectors.stopButton,
+      this.definition.selectors.turnComplete
     )
   }
 
@@ -752,6 +781,113 @@ export abstract class BaseWebSessionProvider implements AIProvider {
     await surface.pressKey('Enter')
   }
 
+  /**
+   * Confirm the prompt actually left the composer, and send it again if it did not.
+   *
+   * {@link submit} reports whether it clicked, never whether anything happened —
+   * a synthetic click on a button the provider had not yet enabled, or one whose
+   * handler swallowed it, is indistinguishable from a successful send. The
+   * composer is what can tell the difference: these front-ends clear it as part
+   * of accepting a message, so text still sitting there after the click is a
+   * prompt that was never sent. That case used to run the full 45-second
+   * reply-start budget before failing as "did not respond", which put the blame on
+   * the provider for something entirely on our side.
+   *
+   * The re-send is deliberately narrow, because the failure it guards against is
+   * cheap and the mistake it could make is not. It fires only when the composer
+   * still holds the prompt *and* no new assistant turn has appeared — under both
+   * conditions nothing was submitted, so an Enter cannot duplicate a message. A
+   * provider that keeps the draft while it answers is therefore left alone.
+   */
+  private async ensureSubmitted(
+    surface: AiSurface,
+    prompt: string,
+    baseline: ReplySnapshot
+  ): Promise<void> {
+    // A beat for the provider's own send handler to clear the composer. Reading
+    // immediately would catch the draft every time and re-send unconditionally.
+    await sleep(700)
+
+    const remaining = await this.readComposerText(surface)
+    if (!remaining) return
+
+    // Compare against the head of what we typed rather than the whole thing: some
+    // composers normalise whitespace or truncate a long paste, and a false
+    // negative here is the safe direction.
+    const head = prompt.trim().slice(0, 40)
+    if (!head || !remaining.includes(head)) return
+
+    // The thread is what settles it. A provider that accepted the message may
+    // still hold the draft for a moment, and re-sending that is a duplicate; a
+    // provider that never took it leaves the thread exactly as it was. Read the
+    // turn content as well as the count, because a count alone can fall as well
+    // as rise on a virtualised thread and masquerade as "nothing happened".
+    const now = await this.readSnapshot(surface)
+    const threadMoved =
+      now.count > baseline.count || (now.text !== null && now.text !== baseline.text)
+    if (threadMoved) return
+
+    this.log.warn(`[ai:${this.id}] prompt still in the composer after submit; sending again`)
+    await this.evalPage<boolean>(
+      surface,
+      focusComposerScript(this.definition.selectors.composer),
+      'focus-composer'
+    )
+    await surface.pressKey('Enter')
+    await sleep(400)
+  }
+
+  /** What the composer currently holds, or null if it could not be read. */
+  private async readComposerText(surface: AiSurface): Promise<string | null> {
+    try {
+      return await this.evalPage<string | null>(
+        surface,
+        readComposerScript(this.definition.selectors.composer),
+        'read-composer'
+      )
+    } catch {
+      // Unreadable is not evidence of an unsent message, and this check is only
+      // ever allowed to add a re-send, never to fail a turn.
+      return null
+    }
+  }
+
+  /**
+   * Say what the page looked like when a turn produced nothing.
+   *
+   * "Did not respond" is what this driver reports for half a dozen unrelated
+   * situations, and they need different fixes: the prompt never left, the provider
+   * is answering and our reader cannot see it, or a navigation took the page away.
+   * Without this the only way to tell them apart was to reproduce it by hand with
+   * the page open. Best-effort — a diagnosis that itself throws must not replace
+   * the honest error the caller is about to raise.
+   */
+  private async diagnoseNoReply(surface: AiSurface, baseline: number): Promise<void> {
+    try {
+      const found = await this.evalPage<NoReplyDiagnosis>(
+        surface,
+        diagnoseNoReplyScript(
+          this.definition.selectors.composer,
+          this.definition.selectors.assistantMessage,
+          this.definition.selectors.generating,
+          this.definition.selectors.stopButton
+        ),
+        'diagnose-no-reply'
+      )
+      const turns = found.turns
+        .map((t) => `${t.selector}[visible=${t.visible} total=${t.matched}]`)
+        .join(' ')
+      this.log.warn(
+        `[ai:${this.id}] no reply after ${TIMING.replyStartMs}ms — url=${found.url} ` +
+          `composerHolds=${found.composerText ? JSON.stringify(found.composerText) : '<empty>'} ` +
+          `generating=${found.generating} stopShowing=${found.stopShowing} baseline=${baseline} ` +
+          `turns: ${turns} pageTail=${JSON.stringify(found.excerpt)}`
+      )
+    } catch (err) {
+      this.log.warn(`[ai:${this.id}] no reply, and the page could not be inspected: ${String(err)}`)
+    }
+  }
+
   /** Note a newly minted provider-side thread id, if the URL now carries one. */
   private async captureConversationId(
     surface: AiSurface,
@@ -793,7 +929,8 @@ export abstract class BaseWebSessionProvider implements AIProvider {
    */
   private async *readReply(
     surface: AiSurface,
-    baseline: number,
+    baseline: ReplySnapshot,
+    prompt: string,
     signal: AbortSignal | undefined
   ): AsyncGenerator<ProviderStreamEvent, string> {
     const startedAt = Date.now()
@@ -805,6 +942,31 @@ export abstract class BaseWebSessionProvider implements AIProvider {
     /** Signature of the last file list emitted, so each one is announced once. */
     let seenFiles = ''
 
+    /**
+     * Is the turn now on screen the answer to what we just sent?
+     *
+     * Asked of the *content*, never of a position. The reader always returns the
+     * newest turn, so before the provider starts answering this is still the turn
+     * that was there before the send — and the only thing that changes when a
+     * reply begins is that text. Two candidates are refused explicitly:
+     *
+     *  - the prompt itself, read back because the provider put the user's own
+     *    message into a container the selector also matches. That is the mistake
+     *    that shows a user their own words as the AI's answer.
+     *  - the turn we recorded before sending, unless the thread has also grown —
+     *    in which case the model really did produce the same answer twice, and
+     *    refusing it would turn a genuine repetition into "did not respond".
+     */
+    const arrived = (snapshot: ReplySnapshot): boolean => {
+      const text = snapshot.text
+      if (text === null || text.length === 0) return false
+      if (prompt && text === prompt) return false
+      if (baseline.text !== null && text === baseline.text && snapshot.count <= baseline.count) {
+        return false
+      }
+      return true
+    }
+
     while (Date.now() - startedAt < TIMING.replyTotalMs) {
       if (signal?.aborted) {
         await this.stopGeneration(surface)
@@ -813,15 +975,20 @@ export abstract class BaseWebSessionProvider implements AIProvider {
 
       const snapshot = await this.evalPage<ReplySnapshot>(
         surface,
-        readReplyScript(
-          this.definition.selectors.assistantMessage,
-          this.definition.selectors.generating,
-          this.definition.selectors.stopButton,
-          baseline,
-          this.definition.selectors.turnComplete
-        ),
+        this.replyReadScript(),
         'read-reply'
       )
+
+      // A `null` here is not an empty page: `evalPage` returns it when the
+      // provider navigated out from under the eval, which is a normal thing for
+      // these front-ends to do mid-turn — claude.ai in particular moves from
+      // /new to /chat/<id> as the first message is accepted. Dereferencing it
+      // threw a TypeError that surfaced as UNKNOWN_ERROR, blaming the provider
+      // for a race this loop is built to poll through. Skip the poll instead.
+      if (!snapshot) {
+        await sleep(TIMING.pollMs)
+        continue
+      }
 
       if (Array.isArray(snapshot.files) && snapshot.files.length > 0) {
         const signature = JSON.stringify(snapshot.files)
@@ -831,20 +998,21 @@ export abstract class BaseWebSessionProvider implements AIProvider {
         }
       }
 
-      if (snapshot.count > baseline && snapshot.text !== null) {
+      if (arrived(snapshot) && snapshot.text !== null) {
         appeared = true
+        const read = snapshot.text
         if (snapshot.complete === true) confirmed = true
 
-        const grown = snapshot.text.length > seen.length
-        if (grown && snapshot.text.startsWith(seen)) {
-          yield { type: 'delta', text: snapshot.text.slice(seen.length) }
-          seen = snapshot.text
+        const grown = read.length > seen.length
+        if (grown && read.startsWith(seen)) {
+          yield { type: 'delta', text: read.slice(seen.length) }
+          seen = read
           lastChangeAt = Date.now()
         } else if (grown) {
           // Longer, but not an extension of what we had: the provider re-rendered
           // the turn from a different base (an edit, or a markdown pass that
           // restructured it). Restate the whole thing rather than emit a bogus diff.
-          seen = snapshot.text
+          seen = read
           lastChangeAt = Date.now()
         }
         // A shorter or equal read falls through and changes nothing: see the
@@ -859,6 +1027,7 @@ export abstract class BaseWebSessionProvider implements AIProvider {
         }
       } else if (!appeared && Date.now() - startedAt > TIMING.replyStartMs) {
         // Nothing arrived at all: find out why rather than time out silently.
+        await this.diagnoseNoReply(surface, baseline.count)
         await this.assertUsable(surface)
         throw new ProviderError('PROVIDER_UNAVAILABLE', this.id, {
           userMessage: `${this.displayName} did not respond. Your conversation is safe — try again or continue with another AI.`
@@ -885,23 +1054,21 @@ export abstract class BaseWebSessionProvider implements AIProvider {
    */
   private async confirmReply(
     surface: AiSurface,
-    baseline: number,
+    _baseline: ReplySnapshot,
     seen: string
   ): Promise<string> {
     if (surface.isDestroyed()) return seen
     try {
       const snapshot = await this.evalPage<ReplySnapshot>(
         surface,
-        readReplyScript(
-          this.definition.selectors.assistantMessage,
-          this.definition.selectors.generating,
-          this.definition.selectors.stopButton,
-          baseline,
-          this.definition.selectors.turnComplete
-        ),
+        this.replyReadScript(),
         'confirm-reply'
       )
-      if (snapshot.count > baseline && typeof snapshot.text === 'string' && snapshot.text.length > seen.length) {
+      // No count test any more, and none is wanted: this reads the newest turn,
+      // which is the one `seen` came from. A longer read of that same turn is a
+      // chunk that painted after the settle poll, and adopting it can only ever
+      // add to the answer — which is the whole point of the extra read.
+      if (snapshot && typeof snapshot.text === 'string' && snapshot.text.length > seen.length) {
         this.log.debug(`[ai:${this.id}] recovered ${snapshot.text.length - seen.length} chars after settling`)
         return snapshot.text
       }
