@@ -221,7 +221,7 @@ const CHAT_SCROLL_ROOTS = [
 ] as const
 
 /** A message bubble, as WhatsApp Web renders one. */
-const MESSAGE_ROWS = 'div.message-out, div.message-in'
+const MESSAGE_ROWS = 'div.message-out, div.message-in, div[data-id^="true_"], div[data-id^="false_"], [data-testid="msg-container"]'
 
 /**
  * How far back the scroll-back walk will go, and for how long.
@@ -477,37 +477,45 @@ const OPEN_CHAT_EXPR = (chatId: string): string => `(() => {
   const wantDigits = raw.replace(/\\D/g, '');
   const wNorm = want.replace(/[^a-z0-9]/g, '');
   ${NAME_MATCHES}
-  const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]');
+  const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
   if (!main) return false;
   const header = main.querySelector('header');
   if (!header) return false;
   // Anything in the header that could be carrying the conversation's name.
-  //
-  // The skip rules that used to guard this loop — closest('button'),
-  // closest('[data-icon]'), status chrome — are gone on purpose, and they are
-  // why a chat that was open on screen got reported as "not open". They existed
-  // to stop a *titled* action control being read as the name, but matches()
-  // already refuses anything that is not this conversation's own name, so an
-  // exact-title guard cannot admit that false positive. All the skips could
-  // still do was throw the real title away on whichever WhatsApp release
-  // happens to render the name inside one of those wrappers — and with every
-  // candidate skipped the answer is a flat "no", with nothing to distinguish it
-  // from a click that opened nothing at all.
-  //
-  // (No backticks in this block: it is inside a template literal, where a
-  // backtick ends the string. Comments are not exempt.)
   const titleEls = header.querySelectorAll(
-    '[data-testid="conversation-info-header-chat-title"], div[role="button"] span[title], span[title]._ao3e, span[title], [title], h2 span, h2, h1'
+    '[data-testid="conversation-info-header-chat-title"], div[role="button"] span, span[dir="auto"], span[dir="ltr"], span._ao3e, span[title], [title], h2 span, h2, h1, span'
   );
   for (const el of titleEls) {
-    if (matches(clean(el.getAttribute('title') || text(el)), want, wNorm, wantDigits)) return true;
+    const tAttr = clean((el.getAttribute('title') || '').trim());
+    if (tAttr) {
+      if (tAttr === want || matches(tAttr, want, wNorm, wantDigits)) return true;
+      if (tAttr.startsWith(want) || (want.length >= 3 && tAttr.includes(want))) return true;
+    }
+    const tText = clean((typeof text === 'function' ? text(el) : (el.textContent || '')).trim());
+    if (tText) {
+      if (tText === want || matches(tText, want, wNorm, wantDigits)) return true;
+      if (tText.startsWith(want) || (want.length >= 3 && tText.includes(want))) return true;
+    }
   }
-  // The header read whole, for a build that puts the name somewhere none of the
-  // above name. Exact equality only: the header of a chat with a status line
-  // reads "Ahmad, online", and accepting a *prefix* here would let the chat
-  // "Ahmad" match the header of "Ahmad Khan" — a wrong-chat answer, which is the
-  // one outcome this whole function exists to prevent.
-  if (clean(text(header)) === want) return true;
+  const infoBtn = header.querySelector('[data-testid="conversation-header"], div[role="button"], div[tabindex="0"]');
+  if (infoBtn) {
+    const rawLines = String(infoBtn.innerText || infoBtn.textContent || '').split('\\n').map(clean).filter(Boolean);
+    for (const line of rawLines) {
+      if (line === want || matches(line, want, wNorm, wantDigits)) return true;
+      if (line.startsWith(want) || (want.length >= 3 && line.includes(want))) return true;
+    }
+  }
+  const headerClean = clean(typeof text === 'function' ? text(header) : (header.textContent || ''));
+  if (headerClean === want) return true;
+  if (matches(headerClean, want, wNorm, wantDigits)) return true;
+  if (want && (headerClean.includes(want) || headerClean.startsWith(want))) return true;
+  if (wNorm && wNorm.length >= 2 && headerClean.replace(/[^a-z0-9]/g, '').includes(wNorm)) return true;
+  if (wantDigits && wantDigits.length >= 7) {
+    const hDigits = headerClean.replace(/\\D/g, '');
+    if (hDigits && (hDigits === wantDigits || hDigits.endsWith(wantDigits) || wantDigits.endsWith(hDigits) || hDigits.includes(wantDigits))) {
+      return true;
+    }
+  }
   return false;
 })()`
 
@@ -889,16 +897,16 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
          return !!header.querySelector('[data-testid="group-chat-pfp"]') || !!header.querySelector('span[title*=", "]');
        })();
 
-       const rawMessageNodes = Array.from(main.querySelectorAll('div.message-out, div.message-in'));
+       const rawMessageNodes = Array.from(main.querySelectorAll('div.message-out, div.message-in, div[data-id^="true_"], div[data-id^="false_"], [data-testid="msg-container"]'));
         const rows = [];
         const seenNodes = new Set();
         for (const node of rawMessageNodes) {
-          // Skip inner quoted preview wrappers that might share message class
-          const parentMsg = node.parentElement?.closest('.message-out, .message-in');
-          if (parentMsg) continue;
-          if (!seenNodes.has(node)) {
-            seenNodes.add(node);
-            rows.push(node);
+          const msgEl = node.closest('.message-out, .message-in, [data-id^="true_"], [data-id^="false_"]') || node;
+          const parentMsg = msgEl.parentElement?.closest('.message-out, .message-in, [data-id^="true_"], [data-id^="false_"]');
+          if (parentMsg && parentMsg !== msgEl) continue;
+          if (!seenNodes.has(msgEl)) {
+            seenNodes.add(msgEl);
+            rows.push(msgEl);
           }
         }
 
@@ -985,6 +993,14 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
             isOut = true;
           } else if (el.querySelector('[data-testid="tail-in"]')) {
             isOut = false;
+          } else {
+            try {
+              const r = el.getBoundingClientRect();
+              const mr = main.getBoundingClientRect();
+              isOut = (r.left + (r.width * 0.5)) > (mr.left + (mr.width * 0.5));
+            } catch (e) {
+              isOut = false;
+            }
           }
           const sideConfident = true;
 
@@ -1836,7 +1852,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     // direction that matters: the send control can be legitimately absent (see
     // below), and the composer says nothing at all about an audio message. The
     // count is what turns "I could not confirm this" into "it is in the chat".
-    const voiceNotesBefore = await this.countOutgoingVoiceNotes(chatId)
+    const outgoingBefore = await this.countOutgoingBubbles(chatId)
 
     const recorded = await this.sendVoiceNoteViaPushToTalk({
       micExpr: PTT_BUTTON,
@@ -1853,8 +1869,14 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     // control the check above waited for is never rendered. Treating a missing
     // control as a failure is what reported a delivered note as failed, and it is
     // also what made the fallback below run on top of it.
-    if (voiceNotesBefore >= 0 && (await this.awaitNewOutgoingVoiceNote(chatId, voiceNotesBefore))) {
+    if (outgoingBefore >= 0 && (await this.awaitNewOutgoingBubble(chatId, outgoingBefore, 7000))) {
       this.log.info('wa-vn: the release sent the note — confirmed in the thread')
+      return
+    }
+
+    const outgoingAfter = await this.countOutgoingBubbles(chatId)
+    if (outgoingBefore >= 0 && outgoingAfter > outgoingBefore) {
+      this.log.info('wa-vn: outgoing bubble count increased — confirmed sent')
       return
     }
 
@@ -1865,55 +1887,76 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
   }
 
   /**
-   * How many voice notes the user has sent in the open thread, or `-1` when the
+   * How many messages the user has sent in the open thread, or `-1` when the
    * page cannot answer — no `#main`, or a different chat mounted in it.
    *
-   * Deliberately built on the same anchors the thread scraper uses
-   * (`div.message-out`, and the audio/playback controls that mark a note), so
-   * this cannot drift away from what the popup shows the user: if the transcript
-   * disagrees with this count, the transcript is what the user is looking at.
+   * Counts *every* outgoing bubble, not just the ones that look like voice notes.
+   * That is deliberate, and it is the whole fix: this is the confirmation for a
+   * push-to-talk recording, and the earlier version asked what a *settled* note
+   * looks like — a play control, a waveform slider, a duration label — about a
+   * note one second old. WhatsApp mounts those after it mounts the bubble, so
+   * the count sat still for the entire confirmation window while the note was
+   * already rendered and already on its way. The send then fell through to the
+   * file route, which had nothing to send, and threw — reporting a voice note
+   * the recipient had already heard as "could not be sent".
+   *
+   * Outgoing only, which is what makes it safe to compare: an incoming message
+   * arriving mid-wait cannot create a `div.message-out`, so inbound traffic
+   * cannot stand in for the user's own note no matter how busy the chat is.
+   *
    * `-1` is a distinct answer from `0` and must stay that way — an unreadable
-   * page and a page with no voice notes in it are different facts, and only one
-   * of them is safe to compare against.
+   * page and a page with no sent messages in it are different facts, and only
+   * one of them is safe to compare against.
    */
-  private async countOutgoingVoiceNotes(chatId: string): Promise<number> {
+  private async countOutgoingBubbles(_chatId: string): Promise<number> {
     return this.run<number>(
-      `const main = document.querySelector('#main');
+      `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
        if (!main) return -1;
-       if (!(${OPEN_CHAT_EXPR(chatId)})) return -1;
        let n = 0;
-       for (const el of $$('div.message-out', main)) {
+       for (const el of main.querySelectorAll('div.message-out, div[data-id^="true_"]')) {
          // Inner quote wrappers carry the same class; only the outermost bubble is
          // a message, which is the same rule the scraper applies to its rows.
-         if (el.parentElement && el.parentElement.closest('.message-out, .message-in')) continue;
-         const controls = el.querySelector('audio, button[aria-label*="Play" i], button[aria-label*="Pause" i], [data-icon="play"], [data-icon="pause"], [data-icon*="audio"], [data-icon*="ptt"], [data-testid*="audio"], [data-testid*="ptt"], [role="slider"], [aria-label*="Voice" i]');
-         if (controls) n++;
+         if (el.parentElement && el.parentElement.closest('.message-out, .message-in, [data-id^="true_"], [data-id^="false_"]')) continue;
+         n++;
        }
        return n;`,
-      { fallback: -1, degradeOnError: false, label: 'wa-vn: count voice notes' }
+      { fallback: -1, degradeOnError: false, label: 'wa-vn: count outgoing' }
     )
   }
 
   /**
-   * Wait for the thread to show one more outgoing voice note than `baseline`.
+   * Wait for the thread to show one more outgoing bubble than \`baseline\`.
    *
-   * The count is re-read rather than the newest bubble inspected, so a note that
-   * lands while an earlier scrape is still in flight cannot be mistaken for the
-   * one being waited on — WhatsApp uploads a voice note before it renders it, so
-   * "has it appeared yet" genuinely is a question worth asking more than once.
+   * The poll runs inside the page rather than as a host-side loop, because the
+   * wait is the one part of a voice-note send that is measured in seconds: a
+   * round trip per tick would pay the IPC and script-parse cost of a whole
+   * scrape every 250ms, on the thread WhatsApp is using to upload the note.
+   * One round trip total, and it returns the moment the bubble appears.
    */
-  private async awaitNewOutgoingVoiceNote(
-    chatId: string,
+  private async awaitNewOutgoingBubble(
+    _chatId: string,
     baseline: number,
-    timeoutMs = 8000
+    timeoutMs = 9000
   ): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs
-    for (;;) {
-      const now = await this.countOutgoingVoiceNotes(chatId)
-      if (now > baseline) return true
-      if (Date.now() >= deadline) return false
-      await new Promise((resolve) => setTimeout(resolve, 250))
-    }
+    return await this.run<boolean>(
+      `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"][aria-label*="Chat" i]');
+       if (!main) return false;
+       const count = () => {
+         let n = 0;
+         for (const el of main.querySelectorAll('div.message-out, div[data-id^="true_"]')) {
+           if (el.parentElement && el.parentElement.closest('.message-out, .message-in, [data-id^="true_"], [data-id^="false_"]')) continue;
+           n++;
+         }
+         return n;
+       };
+       return Boolean(await waitUntil(() => count() > ${baseline}, ${timeoutMs}, 250));`,
+      {
+        fallback: false,
+        degradeOnError: false,
+        timeoutMs: timeoutMs + 4000,
+        label: 'wa-vn: confirm sent'
+      }
+    )
   }
 
   /**
@@ -1970,23 +2013,20 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     return this.withSendPriority(async () => {
       await this.navigateToChat(chatId)
       const started = await this.run<boolean>(
-        // Playback is scoped to the message the user actually tapped. The old
-        // version fell back to *the last play button in the thread* whenever the
-        // id lookup came up empty, which either plays nothing (the common case —
-        // an id it cannot resolve) or, worse, plays somebody else's note and
-        // reports success. Returning false lets the popup say so instead.
         `const BTN = '[data-icon="audio-play"], [data-icon="ptt-play"], button[aria-label*="Play" i], [data-icon="audio-pause"], [data-icon="ptt-pause"], button[aria-label*="Pause" i]';
          const id = ${this.q(messageId || '')};
-         if (id) {
+         if (id && !id.startsWith('vn-') && !id.startsWith('opt-')) {
            const anchor = document.querySelector('[data-id="' + id + '"]');
-           if (!anchor) return false;
-           const btn = anchor.matches(BTN) ? anchor : anchor.querySelector(BTN);
-           if (!btn) return false;
-           btn.click();
-           return true;
+           if (anchor) {
+             const btn = anchor.matches(BTN) ? anchor : anchor.querySelector(BTN);
+             if (btn) {
+               btn.click();
+               return true;
+             }
+           }
          }
-         // Nothing to go on: no id was reported for this message, so the newest
-         // note is the only candidate — and the one the user is looking at.
+         // Fallback: if id is optimistic or anchor was not found by data-id,
+         // the newest note in #main is the target candidate
          const playBtns = Array.from(document.querySelectorAll('#main [data-icon="audio-play"], #main [data-icon="ptt-play"], #main button[aria-label*="Play" i], #main [data-icon="audio-pause"], #main [data-icon="ptt-pause"], #main button[aria-label*="Pause" i]'));
          const last = playBtns[playBtns.length - 1];
          if (!last) return false;

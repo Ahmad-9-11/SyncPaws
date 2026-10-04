@@ -1557,7 +1557,7 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
         { fallback: null, degradeOnError: false, label: `${opts.label}: await send control` }
       )
       if (!spotToSend) {
-        this.log.warn(`${opts.label}: no send control after the release`)
+        this.log.debug(`${opts.label}: no send control after the release`)
         return false
       }
 

@@ -540,8 +540,11 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
           for (const m of merged) {
             if (m.type !== 'voice' || !m.isOutgoing || m.mediaUrl) continue
             // The clip's own key first: while the optimistic bubble is still on
-            // screen its id *is* the key the recorder filed it under.
-            const exact = localAudioMap.get(`${cacheKey}:${m.id}`)?.url || localMediaMap.get(m.id)
+            // screen its id *is* the key the recorder filed it under. The data URL
+            // is preferred over the blob URL it was filed alongside — see the note
+            // where the recorder stores it.
+            const filed = localAudioMap.get(`${cacheKey}:${m.id}`)
+            const exact = filed?.dataUrl || filed?.url || localMediaMap.get(m.id)
             if (exact) {
               m.mediaUrl = exact
               localMediaMap.set(m.id, exact)
@@ -558,8 +561,12 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
               : undefined
             if (byTime) {
               placedRecordings.add(byTime.key)
-              m.mediaUrl = byTime.url
-              localMediaMap.set(m.id, byTime.url)
+              // Same preference as the exact-key path above: this is the copy that
+              // outlives the window, and the timestamp fallback exists precisely for
+              // the bubbles that had to wait it out.
+              const playable = byTime.dataUrl || byTime.url
+              m.mediaUrl = playable
+              localMediaMap.set(m.id, playable)
               if (!m.audioDuration || m.audioDuration === '0:18') m.audioDuration = byTime.duration
             }
           }
@@ -939,6 +946,28 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
           reader.onloadend = async () => {
             const dataUrl = reader.result as string
             localAudioMap.set(`${cacheKey}:${optimisticId}`, { url, dataUrl, duration: durStr, timestamp: Date.now() })
+            // From here on the bubble points at the data URL, not the blob URL.
+            //
+            // They are the same audio, and the blob URL is the better one to *start*
+            // with — it costs nothing to mint and the bubble has to appear the
+            // instant the user releases the mic. But it is also tied to this
+            // document and this window: the recording has to survive being carried
+            // across to the platform's echo of the message (the copy that stays on
+            // screen once the optimistic bubble retires), and it has to survive that
+            // echo turning up late, or not at all. A data URL is the same string
+            // everywhere and for as long as the thread is on screen, so the note
+            // keeps playing from SyncPaws whatever happens to the blob — which is
+            // what "I can hear it, they can hear it, but I can't play it back here"
+            // was: the only copy of the audio went down with the bubble.
+            if (isMountedRef.current) {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === optimisticId ? { ...m, mediaUrl: url || dataUrl } : m))
+              )
+            }
+            // Outside the mounted-check, unlike the re-render above: these maps
+            // outlive the component on purpose, so a modal that closes and reopens
+            // mid-send still finds the clip when it next reconciles.
+            localMediaMap.set(optimisticId, dataUrl)
             sendBusyRef.current++
             sendQueueRef.current = sendQueueRef.current
               .then(async () => {

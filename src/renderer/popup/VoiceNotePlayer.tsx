@@ -56,6 +56,24 @@ function generateWaveform(seedStr: string, count = 26): number[] {
   return bars
 }
 
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  try {
+    const parts = dataUrl.split(',')
+    if (parts.length < 2) return null
+    const mimeMatch = parts[0].match(/:(.*?);/)
+    const mime = mimeMatch ? mimeMatch[1] : 'audio/webm'
+    const bstr = atob(parts[1])
+    let n = bstr.length
+    const u8arr = new Uint8Array(n)
+    while (n--) {
+      u8arr[n] = bstr.charCodeAt(n)
+    }
+    return new Blob([u8arr], { type: mime })
+  } catch {
+    return null
+  }
+}
+
 export function VoiceNotePlayer({
   platformId,
   duration = '0:18',
@@ -98,7 +116,18 @@ export function VoiceNotePlayer({
   useEffect(() => {
     if (!audioUrl) return
 
-    const audio = new Audio(audioUrl)
+    let effectiveUrl = audioUrl
+    let objectUrlToRevoke: string | null = null
+
+    if (audioUrl.startsWith('data:')) {
+      const blob = dataUrlToBlob(audioUrl)
+      if (blob) {
+        effectiveUrl = URL.createObjectURL(blob)
+        objectUrlToRevoke = effectiveUrl
+      }
+    }
+
+    const audio = new Audio(effectiveUrl)
     audio.preload = 'metadata'
     audioRef.current = audio
 
@@ -126,6 +155,9 @@ export function VoiceNotePlayer({
       audio.removeEventListener('ended', onEnded)
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
       audioRef.current = null
+      if (objectUrlToRevoke) {
+        URL.revokeObjectURL(objectUrlToRevoke)
+      }
     }
   }, [audioUrl])
 
@@ -207,9 +239,24 @@ export function VoiceNotePlayer({
           startProgressLoop()
         })
         .catch(() => {
-          // The element exists but will not produce sound — an unsupported
-          // codec, or a blob whose URL has been revoked since it was cached.
-          // Animate nothing and say so.
+          // If local audio play fails, fall back to platform play if available
+          if (onPlayPlatform) {
+            const seq = ++playSeqRef.current
+            Promise.resolve(onPlayPlatform())
+              .then((ok) => {
+                if (seq !== playSeqRef.current) return
+                if (ok === false) {
+                  setPhase('unavailable')
+                  return
+                }
+                if (progress >= 1) setProgress(0)
+                setPhase('playing')
+              })
+              .catch(() => {
+                if (seq === playSeqRef.current) setPhase('unavailable')
+              })
+            return
+          }
           setPhase('unavailable')
         })
       return
