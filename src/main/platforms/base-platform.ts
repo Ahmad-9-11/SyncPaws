@@ -774,7 +774,7 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     // all was written to the log, so "SyncPaws shows me no messages" and "the
     // page genuinely has none" were indistinguishable from the outside. Say it.
     if (!surface || !surface.isReady()) {
-      this.log.warn(
+      this.log.debug(
         `${opts.label ?? 'script'}: no usable view for this platform ` +
           `(surface=${surface ? 'present' : 'missing'}${surface ? `, ready=${String(surface.isReady())}` : ''})`
       )
