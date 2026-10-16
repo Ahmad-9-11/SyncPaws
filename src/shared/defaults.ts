@@ -16,7 +16,9 @@ export const PLATFORM_META: Record<PlatformId, PlatformMeta> = {
     webUrl: 'https://web.whatsapp.com/',
     color: '#25D366',
     sessionPartition: 'persist:whatsapp',
-    maturity: 'full'
+    maturity: 'full',
+    canDeleteMessages: true,
+    canEditMessages: true
   },
   instagram: {
     id: 'instagram',
@@ -24,7 +26,12 @@ export const PLATFORM_META: Record<PlatformId, PlatformMeta> = {
     webUrl: 'https://www.instagram.com/direct/inbox/',
     color: '#E1306C',
     sessionPartition: 'persist:instagram',
-    maturity: 'full'
+    maturity: 'full',
+    // Instagram DMs let you unsend, but have never let you edit a sent message —
+    // so we don't offer Edit there either. Matching the real app includes
+    // matching what it refuses to do.
+    canDeleteMessages: true,
+    canEditMessages: false
   },
   telegram: {
     id: 'telegram',
@@ -32,7 +39,9 @@ export const PLATFORM_META: Record<PlatformId, PlatformMeta> = {
     webUrl: 'https://web.telegram.org/a/',
     color: '#229ED9',
     sessionPartition: 'persist:telegram',
-    maturity: 'full'
+    maturity: 'full',
+    canDeleteMessages: true,
+    canEditMessages: true
   },
   discord: {
     id: 'discord',
@@ -40,7 +49,9 @@ export const PLATFORM_META: Record<PlatformId, PlatformMeta> = {
     webUrl: 'https://discord.com/channels/@me',
     color: '#5865F2',
     sessionPartition: 'persist:discord',
-    maturity: 'stub'
+    maturity: 'stub',
+    canDeleteMessages: false,
+    canEditMessages: false
   },
   slack: {
     id: 'slack',
@@ -48,7 +59,9 @@ export const PLATFORM_META: Record<PlatformId, PlatformMeta> = {
     webUrl: 'https://app.slack.com/client',
     color: '#611F69',
     sessionPartition: 'persist:slack',
-    maturity: 'stub'
+    maturity: 'stub',
+    canDeleteMessages: false,
+    canEditMessages: false
   }
 }
 

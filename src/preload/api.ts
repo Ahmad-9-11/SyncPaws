@@ -86,6 +86,8 @@ export function buildApi(): SyncPawsApi {
     sendClipboard: (targets, image) => invoke(Invoke.SendClipboard, { targets, image: image ?? undefined }),
     sendText: (targets, text) => invoke(Invoke.SendText, { targets, text }),
     sendVoiceNote: (targets, dataUrl, duration) => invoke(Invoke.SendVoiceNote, { targets, dataUrl, duration }),
+    deleteMessage: (req) => invoke(Invoke.DeleteMessage, req),
+    editMessage: (req) => invoke(Invoke.EditMessage, req),
     playVoiceNote: (req) => invoke(Invoke.PlayVoiceNote, req),
     getClipboardImage: () => invoke(Invoke.GetClipboardImage, undefined),
     pickMedia: () => invoke(Invoke.PickMedia, undefined),

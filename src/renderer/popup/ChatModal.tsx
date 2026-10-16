@@ -3,8 +3,9 @@
  *
  * Implements pixel-perfect platform themes (WhatsApp wallpaper & emerald tails,
  * Instagram sunset gradient & pill bubbles, Telegram sky blue), full quoted-reply
- * workflow (click reply -> quoted draft bar -> contextual dispatch), interactive
- * voice notes with soundwave visualizers, quick reactions, and drag support.
+ * workflow (click reply -> quoted draft bar -> contextual dispatch), message
+ * editing and deletion driven through the platform's own UI, interactive voice
+ * notes with soundwave visualizers, quick reactions, and drag support.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, type MouseEvent } from 'react'
 import type { ChatMessage, PlatformId, QuotedMessage, SearchResult } from '@shared/types'
@@ -20,11 +21,15 @@ import {
   SmileIcon,
   ChevronDownIcon,
   SearchIcon,
-  ArrowBackIcon
+  ArrowBackIcon,
+  AlertIcon,
+  EditIcon,
+  TrashIcon
 } from '../shared/icons'
 import { usePopupStore } from './store'
 import { ChatBubble } from './ChatBubble'
 import { QuotedReplyBanner } from './QuotedReplyBanner'
+import { MessageMenu, type MenuAnchor } from './MessageMenu'
 
 interface ChatModalProps {
   chat: SearchResult
@@ -310,6 +315,26 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [replyingTo, setReplyingTo] = useState<QuotedMessage | null>(null)
+  /**
+   * The message being rewritten, if any. Held as the whole message rather than an
+   * id so the edit bar can show what is being changed and the composer can be
+   * seeded with its current text.
+   */
+  const [editing, setEditing] = useState<ChatMessage | null>(null)
+  /** The message whose hover menu is open, with the chevron rect it hangs off. */
+  const [menuFor, setMenuFor] = useState<{ message: ChatMessage; anchor: MenuAnchor } | null>(null)
+  /** The message awaiting a delete confirmation. */
+  const [confirmDelete, setConfirmDelete] = useState<ChatMessage | null>(null)
+  /**
+   * The message currently being deleted. The bubble stays in the thread, dimmed,
+   * until the platform confirms — a delete that appears to work and then
+   * reappears is worse than a short wait.
+   */
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+  /** Message id whose Copy just succeeded, for the menu's confirmation tick. */
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  /** Why the last edit/delete did not happen. Cleared on the next attempt. */
+  const [actionError, setActionError] = useState<string | null>(null)
   const [showScrollBottom, setShowScrollBottom] = useState(false)
   const [searchFilter, setSearchFilter] = useState('')
   const [showSearch, setShowSearch] = useState(false)
@@ -718,6 +743,51 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
     const text = draft.trim()
     if (!text) return
 
+    // Saving an edit is not a send. It takes the composer's text and rewrites the
+    // message the user chose instead of appending anything to the thread — no
+    // optimistic bubble, because the message is already on screen and only its
+    // text is changing.
+    if (editing) {
+      const target = editing
+      setDraft('')
+      setEditing(null)
+      setShowEmojiTray(false)
+      setActionError(null)
+      // Nothing to do, and nothing to explain: the text is what it already was.
+      if (text === target.text.trim()) return
+
+      sendBusyRef.current++
+      sendQueueRef.current = sendQueueRef.current
+        .then(async () => {
+          try {
+            const result = await window.syncpaws.editMessage({
+              platformId: chat.platformId,
+              chatId: chat.chatId,
+              messageId: target.id,
+              text
+            })
+            if (result.ok) {
+              setMessages((prev) => {
+                const next = prev.map((m) => (m.id === target.id ? { ...m, text, edited: true } : m))
+                setCachedMessages(cacheKey, next)
+                return next
+              })
+            } else {
+              setActionError(result.error || 'Could not edit that message.')
+            }
+          } catch {
+            setActionError('Could not edit that message.')
+          } finally {
+            sendBusyRef.current = Math.max(0, sendBusyRef.current - 1)
+          }
+          setTimeout(() => void loadMessages(true), 150)
+        })
+        .catch(() => {
+          /* never let one failed edit wedge the queue */
+        })
+      return
+    }
+
     setDraft('')
     const stagedReply = replyingTo
     setReplyingTo(null)
@@ -784,7 +854,63 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
       .catch(() => {
         /* never let one failed send wedge the queue (the lock is already released) */
       })
-  }, [draft, replyingTo, chat, cacheKey, scrollToBottom, loadMessages])
+  }, [draft, replyingTo, editing, chat, cacheKey, scrollToBottom, loadMessages])
+
+  /**
+   * Retract a message.
+   *
+   * Deliberately routed through the same queue as sends: every one of these
+   * drives the platform's own page, and two of them interleaving would have one
+   * open a menu while the other was typing into a composer.
+   *
+   * The bubble is not removed until the platform says it is gone. The adapter
+   * only reports success on evidence, so by the time this runs the message
+   * really has disappeared on the other end — which is exactly why the wait is
+   * worth it rather than removing it optimistically and putting it back.
+   */
+  const performDelete = useCallback(
+    (msg: ChatMessage) => {
+      setConfirmDelete(null)
+      setActionError(null)
+      setDeletingId(msg.id)
+
+      // Own messages offer the wider delete, someone else's only ever the local one.
+      const forEveryone = msg.isOutgoing
+
+      sendBusyRef.current++
+      sendQueueRef.current = sendQueueRef.current
+        .then(async () => {
+          try {
+            const result = await window.syncpaws.deleteMessage({
+              platformId: chat.platformId,
+              chatId: chat.chatId,
+              messageId: msg.id,
+              forEveryone
+            })
+            if (result.ok) {
+              setMessages((prev) => {
+                const next = prev.filter((m) => m.id !== msg.id)
+                setCachedMessages(cacheKey, next)
+                return next
+              })
+            } else {
+              setActionError(result.error || 'Could not delete that message.')
+            }
+          } catch {
+            setActionError('Could not delete that message.')
+          } finally {
+            setDeletingId(null)
+            sendBusyRef.current = Math.max(0, sendBusyRef.current - 1)
+          }
+          // Reconcile so the thread matches the platform, whichever way it went.
+          setTimeout(() => void loadMessages(true), 150)
+        })
+        .catch(() => {
+          /* never let one failed delete wedge the queue */
+        })
+    },
+    [chat, cacheKey, loadMessages]
+  )
 
   // Send clipboard image
   const handleSendImage = useCallback(() => {
@@ -1083,6 +1209,77 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
     )
   }, [])
 
+  /**
+   * Open the per-message menu. Optimistic bubbles are excluded: they exist only
+   * in this renderer and have no row on the platform yet, so there is nothing
+   * for a delete or an edit to act on.
+   */
+  const handleOpenMenu = useCallback((msg: ChatMessage, anchor: MenuAnchor) => {
+    if (msg.id.startsWith('opt-')) return
+    setActionError(null)
+    setMenuFor({ message: msg, anchor })
+  }, [])
+
+  const closeMenu = useCallback(() => {
+    setMenuFor(null)
+    setCopiedId(null)
+  }, [])
+
+  const handleMenuReply = useCallback(
+    (msg: ChatMessage) => {
+      closeMenu()
+      handleStartReply(msg)
+    },
+    [closeMenu, handleStartReply]
+  )
+
+  const handleMenuCopy = useCallback((msg: ChatMessage) => {
+    if (!msg.text) {
+      setMenuFor(null)
+      return
+    }
+    void navigator.clipboard.writeText(msg.text)
+    setCopiedId(msg.id)
+    // Hold the menu open just long enough to show the tick, then get out of the way.
+    setTimeout(() => {
+      setCopiedId((current) => (current === msg.id ? null : current))
+      setMenuFor((current) => (current?.message.id === msg.id ? null : current))
+    }, 700)
+  }, [])
+
+  /**
+   * Start editing a message.
+   *
+   * The composer is seeded with the message's current text rather than cleared,
+   * because an edit almost always starts from what is already there — and
+   * because an empty box would make "I meant to change one word" mean retyping
+   * the whole thing.
+   */
+  const handleMenuEdit = useCallback(
+    (msg: ChatMessage) => {
+      closeMenu()
+      setReplyingTo(null)
+      setEditing(msg)
+      setDraft(msg.text)
+      setShowEmojiTray(false)
+      requestAnimationFrame(() => inputRef.current?.focus())
+    },
+    [closeMenu]
+  )
+
+  const handleMenuDelete = useCallback(
+    (msg: ChatMessage) => {
+      closeMenu()
+      setConfirmDelete(msg)
+    },
+    [closeMenu]
+  )
+
+  const cancelEdit = useCallback(() => {
+    setEditing(null)
+    setDraft('')
+  }, [])
+
   // Filter messages for live search
   const filteredMessages = useMemo(() => {
     if (!searchFilter.trim()) return messages
@@ -1251,6 +1448,10 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
                 contactName={chat.name}
                 onReply={handleStartReply}
                 onReact={handleReact}
+                onOpenMenu={handleOpenMenu}
+                menuOpen={menuFor?.message.id === msg.id}
+                deleting={deletingId === msg.id}
+                editing={editing?.id === msg.id}
                 onOpenMedia={(msg) => {
                   if (msg.mediaUrl) {
                     setImageZoom(1)
@@ -1314,6 +1515,45 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
           isComposerDraft
           onCancel={() => setReplyingTo(null)}
         />
+      )}
+
+      {/* Editing Staged Bar — the same slot as the reply bar, because it is the
+          same kind of thing: something staged above the composer that changes
+          what submitting will do. */}
+      {editing && (
+        <div className="flex items-center gap-2 border-l-[3px] border-accent bg-surface-2 px-3 py-1.5">
+          <EditIcon size={14} className="shrink-0 text-accent" />
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-bold leading-tight text-accent">Editing message</div>
+            <div className="truncate text-[11.5px] leading-tight text-fg-subtle">{editing.text}</div>
+          </div>
+          <button
+            type="button"
+            onClick={cancelEdit}
+            title="Cancel edit"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-fg-subtle transition-colors hover:bg-surface-3 hover:text-fg"
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+      )}
+
+      {/* Edit / delete failure. Sits above the composer rather than in a toast,
+          because the thing that failed is right there and the reason belongs
+          next to it. */}
+      {actionError && (
+        <div className="flex items-start gap-2 border-t border-[#ff453a]/25 bg-[#ff453a]/10 px-3 py-1.5">
+          <AlertIcon size={13} className="mt-0.5 shrink-0 text-[#ff453a]" />
+          <span className="min-w-0 flex-1 text-[11.5px] leading-snug text-fg">{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            title="Dismiss"
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-fg-subtle transition-colors hover:bg-surface-3 hover:text-fg"
+          >
+            <CloseIcon size={11} />
+          </button>
+        </div>
       )}
 
       {/* Emoji Quick Tray */}
@@ -1436,12 +1676,19 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
                   } else if (e.key === 'Escape') {
                     e.preventDefault()
                     if (fullscreenImage) setFullscreenImage(null)
+                    else if (editing) cancelEdit()
                     else if (replyingTo) setReplyingTo(null)
                     else if (showEmojiTray) setShowEmojiTray(false)
                     else onBack()
                   }
                 }}
-                placeholder={replyingTo ? `Reply to ${replyingTo.senderName || 'message'}…` : `Message ${chat.name}…`}
+                placeholder={
+                  editing
+                    ? 'Edit message…'
+                    : replyingTo
+                      ? `Reply to ${replyingTo.senderName || 'message'}…`
+                      : `Message ${chat.name}…`
+                }
                 className="min-w-0 flex-1 bg-transparent text-[14px] leading-none text-fg placeholder:text-fg-subtle focus:outline-none"
                 spellCheck
                 autoComplete="off"
@@ -1598,6 +1845,59 @@ export function ChatModal({ chat, onBack, onClose }: ChatModalProps): JSX.Elemen
           {/* Bottom Hint */}
           <div className="lightbox-controls pb-3 text-center text-[10.5px] text-white/40">
             Click image to zoom in • Drag to pan when zoomed
+          </div>
+        </div>
+      )}
+
+      {/* Per-message menu. Fixed-positioned, so it lives outside the scrolling
+          feed — inside it, the scroller's overflow would clip the menu. */}
+      {menuFor && (
+        <MessageMenu
+          message={menuFor.message}
+          platformId={chat.platformId}
+          anchor={menuFor.anchor}
+          copied={copiedId === menuFor.message.id}
+          onReply={() => handleMenuReply(menuFor.message)}
+          onCopy={() => handleMenuCopy(menuFor.message)}
+          onEdit={() => handleMenuEdit(menuFor.message)}
+          onDelete={() => handleMenuDelete(menuFor.message)}
+          onClose={closeMenu}
+        />
+      )}
+
+      {/* Delete confirmation. The last thing between the user and something that
+          cannot be undone, so it names the message and the exact consequence. */}
+      {confirmDelete && (
+        <div className="absolute inset-0 z-40 flex items-end justify-center bg-black/25 p-sm backdrop-blur-[2px]">
+          <div className="w-full rounded-xl bg-surface p-sm text-fg shadow-popup ring-1 ring-inset ring-line/60">
+            <p className="pb-xs text-fine font-semibold">
+              {confirmDelete.isOutgoing ? 'Delete for everyone?' : 'Delete for me?'}
+            </p>
+            <p className="max-h-16 overflow-hidden text-micro leading-snug text-fg-subtle">
+              {confirmDelete.text || 'This message'}
+            </p>
+            <p className="pt-xs text-micro leading-snug text-fg-subtle">
+              {confirmDelete.isOutgoing
+                ? 'It will be removed for you and for everyone else in this chat. This cannot be undone.'
+                : 'It will be removed from SyncPaws and your WhatsApp. Other people keep their copy.'}
+            </p>
+            <div className="flex items-center justify-end gap-xs pt-sm">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(null)}
+                className="rounded-pill px-md py-1.5 text-fine font-medium text-fg-muted transition-colors hover:bg-surface-2 hover:text-fg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => performDelete(confirmDelete)}
+                className="flex items-center gap-xs rounded-pill bg-[#ff453a] px-md py-1.5 text-fine font-semibold text-white transition-opacity hover:opacity-90"
+              >
+                <TrashIcon size={13} />
+                Delete
+              </button>
+            </div>
           </div>
         </div>
       )}

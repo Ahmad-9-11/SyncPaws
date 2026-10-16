@@ -53,6 +53,10 @@ export const Invoke = {
   SendClipboard: 'sp:send-clipboard',
   SendText: 'sp:send-text',
   SendVoiceNote: 'sp:send-voicenote',
+  /** Retract a message on the platform behind the popup (delete for me / everyone). */
+  DeleteMessage: 'sp:chat:delete',
+  /** Rewrite an already-sent message, using the platform's own edit flow. */
+  EditMessage: 'sp:chat:edit',
   PlayVoiceNote: 'sp:play-voicenote',
   GetClipboardImage: 'sp:clipboard:get',
   /** Open the OS file chooser and read what the user picked, in the main process. */
@@ -195,6 +199,45 @@ export interface SendVoiceNoteRequest {
   duration?: string
 }
 
+/**
+ * Payload to retract one message.
+ *
+ * `forEveryone` is the *intent*; whether the platform honours it is the
+ * platform's call, and the adapter reports what actually happened rather than
+ * assuming. Own messages offer it, someone else's never do.
+ */
+export interface DeleteMessageRequest {
+  platformId: PlatformId
+  chatId: string
+  messageId: string
+  forEveryone: boolean
+}
+
+/** Payload to rewrite one already-sent message. */
+export interface EditMessageRequest {
+  platformId: PlatformId
+  chatId: string
+  messageId: string
+  text: string
+}
+
+/**
+ * Outcome of a single-message mutation.
+ *
+ * Deliberately not `SendResult[]`: that describes a fan-out across chats, and
+ * its `target` is a `SendTarget` — the wrong shape for an action on one message
+ * inside one already-open chat.
+ */
+export interface MessageActionResult {
+  ok: boolean
+  /**
+   * Why it did not happen, phrased for the person who asked. A refusal is a
+   * normal outcome here — a message whose row cannot be positively identified is
+   * refused rather than guessed at, because a mis-targeted delete is permanent.
+   */
+  error?: string
+}
+
 /** Payload for triggering native platform playback of a voice note. */
 export interface PlayVoiceNoteRequest {
   platformId: PlatformId
@@ -309,6 +352,8 @@ export interface InvokeContract {
   [Invoke.SendClipboard]: { request: SendClipboardRequest; response: SendResult[] }
   [Invoke.SendText]: { request: SendTextRequest; response: SendResult[] }
   [Invoke.SendVoiceNote]: { request: SendVoiceNoteRequest; response: SendResult[] }
+  [Invoke.DeleteMessage]: { request: DeleteMessageRequest; response: MessageActionResult }
+  [Invoke.EditMessage]: { request: EditMessageRequest; response: MessageActionResult }
   [Invoke.PlayVoiceNote]: { request: PlayVoiceNoteRequest; response: boolean }
   [Invoke.GetClipboardImage]: { request: void; response: ClipboardImage | null }
   [Invoke.PickMedia]: { request: void; response: PickMediaResponse }

@@ -18,62 +18,10 @@
  */
 import { dialog, type BrowserWindow } from 'electron'
 import { readFileSync, statSync } from 'node:fs'
-import { basename, extname } from 'node:path'
-import { MAX_ATTACHMENT_BYTES, type OutgoingMedia } from '@shared/types'
+import { basename } from 'node:path'
+import type { OutgoingMedia } from '@shared/types'
+import { attachmentRefusal, kindFor, resolveMime } from '@shared/attachments'
 import type { PickMediaResponse } from '@shared/ipc-channels'
-
-/**
- * MIME type for each extension we can name. Anything absent is reported as
- * `application/octet-stream`, which is what a chat app needs to see to treat a
- * file as a plain document rather than guessing from a wrong type.
- */
-const MIME_BY_EXTENSION: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.jfif': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.bmp': 'image/bmp',
-  '.heic': 'image/heic',
-  '.avif': 'image/avif',
-  '.mp4': 'video/mp4',
-  '.mov': 'video/quicktime',
-  '.webm': 'video/webm',
-  '.mkv': 'video/x-matroska',
-  '.avi': 'video/x-msvideo',
-  '.m4v': 'video/x-m4v',
-  '.mp3': 'audio/mpeg',
-  '.m4a': 'audio/mp4',
-  '.ogg': 'audio/ogg',
-  '.opus': 'audio/opus',
-  '.wav': 'audio/wav',
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain',
-  '.csv': 'text/csv',
-  '.zip': 'application/zip'
-}
-
-/**
- * Which attachment route the platform should use.
- *
- * Only images have a clipboard form, so only images can go in as a paste — which
- * is what a real Ctrl+V does, and the one mechanism that cannot land in a
- * platform's sticker picker instead of its conversation. Video and documents are
- * always dropped.
- */
-function kindFor(mime: string): OutgoingMedia['kind'] {
-  if (mime.startsWith('image/')) return 'image'
-  if (mime.startsWith('video/')) return 'video'
-  return 'document'
-}
-
-/** A human-readable size, for the message shown when a file is too big. */
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
 
 /**
  * Read one chosen file into an attachment, or explain why it cannot be one.
@@ -81,30 +29,32 @@ function formatBytes(bytes: number): string {
  * Returns a string on refusal rather than throwing: a file the user picked that
  * we decline to carry is an ordinary outcome with something to say about it, and
  * the caller shows that sentence verbatim.
+ *
+ * The size and MIME decisions live in `@shared/attachments` rather than here,
+ * because the same file can also arrive by drag-and-drop — in the renderer, with
+ * no path at all — and both routes have to describe it identically.
  */
 function readOne(path: string): OutgoingMedia | string {
+  const name = basename(path) || 'attachment'
+
   let size: number
   try {
     size = statSync(path).size
   } catch {
-    return `Could not read ${basename(path)}.`
+    return `Could not read ${name}.`
   }
-  if (size === 0) return `${basename(path)} is empty.`
-  if (size > MAX_ATTACHMENT_BYTES) {
-    return `${basename(path)} is ${formatBytes(size)} — the limit for sending is ${formatBytes(
-      MAX_ATTACHMENT_BYTES
-    )}.`
-  }
+
+  const refusal = attachmentRefusal(name, size)
+  if (refusal) return refusal
 
   let bytes: Buffer
   try {
     bytes = readFileSync(path)
   } catch {
-    return `Could not read ${basename(path)}.`
+    return `Could not read ${name}.`
   }
 
-  const name = basename(path) || 'attachment'
-  const mime = MIME_BY_EXTENSION[extname(name).toLowerCase()] ?? 'application/octet-stream'
+  const mime = resolveMime(name)
   return {
     name,
     mime,

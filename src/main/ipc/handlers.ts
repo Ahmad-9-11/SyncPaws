@@ -32,6 +32,8 @@ export function registerIpcHandlers(controller: AppController): void {
   handle(Invoke.SendClipboard, (req) => controller.sendClipboard(req))
   handle(Invoke.SendText, (req) => controller.sendText(req))
   handle(Invoke.SendVoiceNote, (req) => controller.sendVoiceNote(req))
+  handle(Invoke.DeleteMessage, (req) => controller.deleteMessage(req))
+  handle(Invoke.EditMessage, (req) => controller.editMessage(req))
   handle(Invoke.PlayVoiceNote, (req) => controller.playVoiceNote(req))
   handle(Invoke.GetClipboardImage, () => controller.getClipboardImage())
   handle(Invoke.PickMedia, () => controller.pickMedia())

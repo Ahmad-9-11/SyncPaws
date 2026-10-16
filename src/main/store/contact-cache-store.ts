@@ -45,6 +45,17 @@ interface Snapshot {
  */
 const MAX_ROWS = 2000
 
+/**
+ * Rows kept in the recents snapshot.
+ *
+ * Small on purpose. The recents snapshot backs the popup's *idle view* — the
+ * list of chats the user is actually in — so it only ever holds a few dozen
+ * rows per platform, and a stale entry from a fortnight ago is worse than a
+ * missing one. Capping it well below {@link MAX_ROWS} is what keeps a file that
+ * is read at the very start of a launch cheap to parse.
+ */
+const MAX_RECENT_ROWS = 400
+
 /** How long to wait after the last change before writing. */
 const WRITE_DEBOUNCE_MS = 2500
 
@@ -53,12 +64,27 @@ const SNAPSHOT_VERSION = 1
 export class ContactCacheStore {
   private readonly log = logger.scoped('contacts-store')
   private readonly store: Store<Snapshot>
+  /**
+   * The recents snapshot, kept in its own file rather than as a second field.
+   *
+   * The two are written by different producers on different schedules — the
+   * search cache by a long walk that batches every few hundred milliseconds,
+   * recents by one read of each chat list — and sharing one file would mean
+   * every batch of the walk rewrote the recents along with it.
+   */
+  private readonly recentsStore: Store<Snapshot>
   private timer: NodeJS.Timeout | null = null
   private pending: SearchResult[] | null = null
+  private recentsTimer: NodeJS.Timeout | null = null
+  private recentsPending: SearchResult[] | null = null
 
   constructor() {
     this.store = new Store<Snapshot>({
       name: 'syncpaws-contacts',
+      defaults: { version: SNAPSHOT_VERSION, savedAt: 0, rows: [] }
+    })
+    this.recentsStore = new Store<Snapshot>({
+      name: 'syncpaws-recents',
       defaults: { version: SNAPSHOT_VERSION, savedAt: 0, rows: [] }
     })
   }
@@ -80,19 +106,25 @@ export class ContactCacheStore {
    * staring at the same wrong list, so the file is repaired as it is read.
    */
   load(): SearchResult[] {
-    try {
-      const snapshot = this.store.store
-      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION) return []
-      const rows = Array.isArray(snapshot.rows) ? snapshot.rows : []
-      const usable = rows.filter(isRow).map(repairRow).slice(0, MAX_ROWS)
-      if (usable.length > 0) {
-        this.log.info(`restored ${usable.length} contacts from the previous session`)
-      }
-      return usable
-    } catch (err) {
-      this.log.warn('could not read the saved contact cache', err)
-      return []
-    }
+    return this.read(this.store, MAX_ROWS, 'contacts')
+  }
+
+  /**
+   * The previous session's recents — the popup's idle view, as it last looked.
+   *
+   * This is what makes a cold start instant *and* honest. Without it the idle
+   * view has nothing to show until the first platform logs in and answers, which
+   * on WhatsApp Web means a spinner for several seconds. With it, the list the
+   * user sees is the one they saw when they last quit — real chats in real
+   * order — and the live read corrects it a moment later.
+   *
+   * Deliberately not seeded from {@link load}'s snapshot: that one is the
+   * accumulated search cache, whose rows carry timestamps from three different
+   * sources, and paging the idle view straight out of it is what surfaced people
+   * the user had never messaged.
+   */
+  loadRecents(): SearchResult[] {
+    return this.read(this.recentsStore, MAX_RECENT_ROWS, 'recents')
   }
 
   /**
@@ -111,17 +143,79 @@ export class ContactCacheStore {
     }, WRITE_DEBOUNCE_MS)
   }
 
+  /** Note the current recent-chat set. Same contract as {@link schedule}. */
+  scheduleRecents(rows: readonly SearchResult[]): void {
+    if (this.recentsTimer) clearTimeout(this.recentsTimer)
+    this.recentsPending = rows.slice(0, MAX_RECENT_ROWS)
+    this.recentsTimer = setTimeout(() => {
+      this.recentsTimer = null
+      this.flushRecents()
+    }, WRITE_DEBOUNCE_MS)
+  }
+
   /** Write immediately — for shutdown, where there is no time to wait. */
   flush(): void {
+    this.recentsFlushInto(false)
+  }
+
+  /** Write the recents snapshot immediately. */
+  flushRecents(): void {
+    this.recentsFlushInto(true)
+  }
+
+  /** Write both snapshots immediately. Called on shutdown. */
+  flushAll(): void {
+    this.write(this.store, ...this.take(false))
+    this.write(this.recentsStore, ...this.take(true))
+  }
+
+  // --- internals -----------------------------------------------------------
+
+  /** Read one snapshot, tolerating a truncated write or an older shape. */
+  private read(store: Store<Snapshot>, max: number, what: string): SearchResult[] {
+    try {
+      const snapshot = store.store
+      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION) return []
+      const rows = Array.isArray(snapshot.rows) ? snapshot.rows : []
+      const usable = rows.filter(isRow).map(repairRow).slice(0, max)
+      if (usable.length > 0) {
+        this.log.info(`restored ${usable.length} ${what} from the previous session`)
+      }
+      return usable
+    } catch (err) {
+      this.log.warn(`could not read the saved ${what}`, err)
+      return []
+    }
+  }
+
+  /** Clear the timer and claim whatever is pending for `recents` (or not). */
+  private take(recents: boolean): [SearchResult[] | null] {
+    if (recents) {
+      if (this.recentsTimer) {
+        clearTimeout(this.recentsTimer)
+        this.recentsTimer = null
+      }
+      const rows = this.recentsPending
+      this.recentsPending = null
+      return [rows]
+    }
     if (this.timer) {
       clearTimeout(this.timer)
       this.timer = null
     }
     const rows = this.pending
     this.pending = null
+    return [rows]
+  }
+
+  private recentsFlushInto(recents: boolean): void {
+    this.write(recents ? this.recentsStore : this.store, ...this.take(recents))
+  }
+
+  private write(store: Store<Snapshot>, rows: SearchResult[] | null): void {
     if (!rows) return
     try {
-      this.store.set({
+      store.set({
         version: SNAPSHOT_VERSION,
         savedAt: Date.now(),
         rows: rows.map(withoutInlineAvatar)

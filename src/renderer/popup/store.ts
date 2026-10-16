@@ -19,6 +19,21 @@ export function resultKey(r: Pick<SearchResult, 'platformId' | 'chatId'>): strin
   return `${r.platformId}:${r.chatId}`
 }
 
+/**
+ * A file dragged onto the app, waiting for the user to say where it goes.
+ *
+ * Held until the destination is chosen or the drop is cancelled, because the
+ * question a drop asks — "who is this for?" — has no default answer. Dragging a
+ * file *into an open conversation* is the one case that does, and it is answered
+ * by confirming rather than by sending directly: a drop is easy to fumble, and a
+ * file that goes to the wrong person cannot be taken back.
+ */
+export interface PendingDrop {
+  media: OutgoingMedia
+  /** An aside to show with it — e.g. that a multi-file drop kept only the first. */
+  note?: string
+}
+
 interface PopupState {
   query: string
   /** The message being composed in the DM bar — the popup's primary action. */
@@ -52,12 +67,35 @@ interface PopupState {
   nextOffset: number | null
   /** True while a further page of contacts is in flight. */
   loadingMore: boolean
+  /**
+   * The idle chat list as it was last read, unfiltered.
+   *
+   * Held apart from `results` so a keystroke can be answered from it in the same
+   * frame — see `useSearch`. `results` is the wrong source for that: once a query
+   * is active it holds the *previous* query's answer, and filtering that again
+   * makes the list shrink as the user refines and refuse to grow back when they
+   * delete a character.
+   */
+  idleResults: SearchResult[]
+  /** A dragged-in file awaiting a destination, if any. */
+  pendingDrop: PendingDrop | null
+  /**
+   * True while a file is being carried over the popup.
+   *
+   * Separate from `pendingDrop` because the two are the before and after of one
+   * gesture, and only the second one has anything to send.
+   */
+  dragActive: boolean
 
   setQuery: (query: string) => void
   setDraft: (draft: string) => void
   setResults: (results: SearchResult[]) => void
   /** Extend `results` with a later page, skipping any row already present. */
   appendResults: (results: SearchResult[]) => void
+  /** Record the unfiltered idle list, in place or extended by a later page. */
+  setIdleResults: (results: SearchResult[], append?: boolean) => void
+  setPendingDrop: (drop: PendingDrop | null) => void
+  setDragActive: (active: boolean) => void
   setActiveChat: (chat: SearchResult | null) => void
   setLoading: (loading: boolean) => void
   setError: (error: string | null) => void
@@ -99,10 +137,23 @@ export const usePopupStore = create<PopupState>((set) => ({
   contactsTotal: 0,
   nextOffset: null,
   loadingMore: false,
+  idleResults: [],
+  pendingDrop: null,
+  dragActive: false,
 
   setQuery: (query) => set({ query }),
   setDraft: (draft) => set({ draft }),
   setActiveChat: (activeChat) => set({ activeChat }),
+  setPendingDrop: (pendingDrop) => set({ pendingDrop }),
+  setDragActive: (dragActive) => set({ dragActive }),
+  setIdleResults: (incoming, append) =>
+    set((state) => {
+      if (!append) return { idleResults: incoming }
+      const seen = new Set(state.idleResults.map(resultKey))
+      const fresh = incoming.filter((r) => !seen.has(resultKey(r)))
+      if (fresh.length === 0) return {}
+      return { idleResults: [...state.idleResults, ...fresh] }
+    }),
   setResults: (results) =>
     set((state) => ({
       results,
@@ -156,6 +207,12 @@ export const usePopupStore = create<PopupState>((set) => ({
       // closes on blur, so leaving one armed would mean a later Ctrl+Space and a
       // stray Enter could send a file the user chose minutes ago and forgot.
       attachedMedia: null,
+      // A held drop goes the same way, and for a stronger version of the same
+      // reason: it is not a chip in a bar but a prompt filling the panel, so
+      // surviving a close would mean reopening SyncPaws to a question about a
+      // file dropped in a previous, abandoned moment.
+      pendingDrop: null,
+      dragActive: false,
       error: null,
       highlight: state.results.length > 0 ? 0 : -1,
       selected: new Map(),
@@ -168,6 +225,8 @@ export const usePopupStore = create<PopupState>((set) => ({
       draft: '',
       activeChat: null,
       attachedMedia: null,
+      pendingDrop: null,
+      dragActive: false,
       error: null,
       highlight: state.results.length > 0 ? 0 : -1,
       selected: new Map(),

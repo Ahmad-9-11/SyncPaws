@@ -40,6 +40,14 @@ export interface PlatformMeta {
   /** Electron partition string, e.g. `persist:whatsapp`. */
   sessionPartition: string
   maturity: AdapterMaturity
+  /**
+   * Whether this platform's adapter can drive its own delete UI. False means the
+   * popup draws no delete affordance at all — a menu that cannot act is worse
+   * than no menu. See `BasePlatformAdapter.deleteMessage`.
+   */
+  canDeleteMessages: boolean
+  /** Whether this platform's adapter can drive its own edit UI. */
+  canEditMessages: boolean
 }
 
 /** Login / health of a platform session at runtime. */
@@ -116,6 +124,12 @@ export interface ChatMessage {
   reactions?: MessageReaction[]
   /** Delivery status for optimistic sending & read receipts in the UI. */
   status?: 'sending' | 'sent' | 'delivered' | 'read' | 'failed'
+  /**
+   * True once the message has been rewritten. Set from the platform's own edited
+   * marker when it reports one, or locally right after a successful edit, so the
+   * "edited" label is part of the message rather than a transient UI state.
+   */
+  edited?: boolean
   /** True when the sender is currently actively typing in this thread. */
   isTyping?: boolean
 }

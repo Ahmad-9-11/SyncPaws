@@ -1,21 +1,30 @@
 /**
  * SearchBar — the pill-shaped search input that owns the popup's focus, with a
- * leading glyph, an inline loading spinner, and a quiet settings affordance.
+ * leading glyph, an inline loading spinner, and the panel's chrome: the AI
+ * workspace toggle, settings, and the close button.
+ *
+ * The close button is the popup's only pointer-driven dismissal now that the
+ * panel no longer hides when it loses focus, so it is part of this row rather
+ * than something the shell overlays. Escape remains as the keyboard
+ * equivalent — see `App`.
+ *
  * Text entry only; the panel handles navigation keys (see App). Enter hands off
  * to `onEnter` so the shell can move focus down into the message composer.
  */
 import { forwardRef } from 'react'
 import { usePopupStore } from './store'
-import { SearchIcon, SpinnerIcon, SettingsIcon } from '../shared/icons'
+import { SearchIcon, SpinnerIcon, SettingsIcon, CloseIcon } from '../shared/icons'
 
 interface SearchBarProps {
   /** Fired on Enter — the shell uses it to focus the DM composer. */
   onEnter?: () => void
   onOpenAi?: () => void
+  /** Dismiss the popup. The panel's only pointer dismissal. */
+  onClose?: () => void
 }
 
 export const SearchBar = forwardRef<HTMLInputElement, SearchBarProps>(function SearchBar(
-  { onEnter, onOpenAi },
+  { onEnter, onOpenAi, onClose },
   ref
 ) {
   const query = usePopupStore((s) => s.query)
@@ -66,6 +75,17 @@ export const SearchBar = forwardRef<HTMLInputElement, SearchBarProps>(function S
       >
         <SettingsIcon size={19} />
       </button>
+      {onClose && (
+        <button
+          type="button"
+          onClick={onClose}
+          title="Close (Esc)"
+          aria-label="Close"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-pill text-fg-muted transition-colors hover:bg-red-500/10 hover:text-red-500 active:scale-95"
+        >
+          <CloseIcon size={19} />
+        </button>
+      )}
     </div>
   )
 })

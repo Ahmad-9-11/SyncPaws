@@ -2,7 +2,8 @@
  * ChatBubble — Platform-authentic message bubble component.
  *
  * Renders platform-accurate bubble tails, colors, quoted replies, voice note waveforms,
- * images, reaction badges, and quick hover actions (Reply ↩️, React ❤️, Copy 📋).
+ * images, reaction badges, quick hover actions (Reply ↩️, React ❤️, Copy 📋), and the
+ * chevron that opens the per-message menu (Reply / Copy / Edit / Delete).
  */
 import { useState, useCallback, memo } from 'react'
 import type { ChatMessage, PlatformId } from '@shared/types'
@@ -13,10 +14,12 @@ import {
   SpinnerIcon,
   ReplyIcon,
   CopyIcon,
-  HeartIcon
+  HeartIcon,
+  ChevronDownIcon
 } from '../shared/icons'
 import { VoiceNotePlayer } from './VoiceNotePlayer'
 import { QuotedReplyBanner } from './QuotedReplyBanner'
+import type { MenuAnchor } from './MessageMenu'
 
 interface ChatBubbleProps {
   message: ChatMessage
@@ -31,6 +34,14 @@ interface ChatBubbleProps {
    * it could not be played, which the player surfaces instead of animating over.
    */
   onPlayVoiceNote?: (msg: ChatMessage) => void | boolean | Promise<void | boolean>
+  /** Open the per-message menu, anchored on the chevron that was clicked. */
+  onOpenMenu?: (msg: ChatMessage, anchor: MenuAnchor) => void
+  /** True while this message's menu is open, so the chevron stays lit. */
+  menuOpen?: boolean
+  /** True while a delete is in flight, so the bubble reads as busy, not gone. */
+  deleting?: boolean
+  /** True while this message is the one being edited in the composer. */
+  editing?: boolean
 }
 
 export const ChatBubble = memo(function ChatBubble({
@@ -41,7 +52,11 @@ export const ChatBubble = memo(function ChatBubble({
   onReact,
   onScrollToMessage,
   onOpenMedia,
-  onPlayVoiceNote
+  onPlayVoiceNote,
+  onOpenMenu,
+  menuOpen,
+  deleting,
+  editing
 }: ChatBubbleProps): JSX.Element {
   const [showActions, setShowActions] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -100,6 +115,22 @@ export const ChatBubble = memo(function ChatBubble({
 
   const styles = getBubbleStyles()
 
+  /**
+   * The chevron opens the menu, and is measured from the click rather than from
+   * the bubble: the menu hangs off the chevron, so that is the edge it should
+   * line up with. Reported to the parent instead of rendering the menu here —
+   * the message feed is a scroller, and a menu rendered inside it would be
+   * clipped by it.
+   */
+  const handleOpenMenu = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.stopPropagation()
+      const r = e.currentTarget.getBoundingClientRect()
+      onOpenMenu?.(message, { top: r.top, bottom: r.bottom, left: r.left, right: r.right })
+    },
+    [message, onOpenMenu]
+  )
+
   const isVoice =
     message.type === 'voice' ||
     message.text === '🎤 Voice message' ||
@@ -130,8 +161,10 @@ export const ChatBubble = memo(function ChatBubble({
         {/* Main Bubble Card */}
         <div
           onDoubleClick={() => onReply?.(message)}
-          className={`relative px-3.5 py-2 text-[13.5px] leading-relaxed break-words select-text ${
+          className={`relative px-3.5 py-2 text-[13.5px] leading-relaxed break-words select-text transition-opacity ${
             isOutgoing ? styles.outgoing : styles.incoming
+          } ${deleting ? 'pointer-events-none opacity-50' : ''} ${
+            editing ? 'ring-2 ring-accent/70 ring-offset-1 ring-offset-transparent' : ''
           }`}
         >
           {/* Quoted / Replied-To Message Attachment */}
@@ -193,10 +226,15 @@ export const ChatBubble = memo(function ChatBubble({
           >
             {timeDisplay && <span>{timeDisplay}</span>}
 
+            {/* WhatsApp prints this inline with the time, on the same baseline. */}
+            {message.edited && <span className="opacity-80">edited</span>}
+
             {/* Status checkmarks for outgoing */}
             {isOutgoing && (
               <span className="inline-flex items-center gap-0.5">
-                {message.status === 'sending' ? (
+                {deleting ? (
+                  <SpinnerIcon size={10} className="text-fg-subtle dark:text-white/80" />
+                ) : message.status === 'sending' ? (
                   <SpinnerIcon size={10} className={platformId === 'instagram' ? 'text-white/80' : 'text-fg-subtle dark:text-white/80'} />
                 ) : message.status === 'failed' ? (
                   <span className="text-[#ff453a] font-bold">✕</span>
@@ -210,6 +248,24 @@ export const ChatBubble = memo(function ChatBubble({
                   <CheckSingleIcon size={11} className="text-fg-subtle/80 dark:text-white/60" />
                 )}
               </span>
+            )}
+
+            {/* Per-message menu trigger. Fades in with the bubble's hover, and
+                stays lit while its own menu is open — otherwise the menu would
+                look detached from the message it belongs to. */}
+            {onOpenMenu && !deleting && (
+              <button
+                type="button"
+                onClick={handleOpenMenu}
+                title="More"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen ? true : undefined}
+                className={`-mr-1 flex h-4 w-4 items-center justify-center rounded-full transition-opacity ${
+                  menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                } hover:bg-black/10 dark:hover:bg-white/15`}
+              >
+                <ChevronDownIcon size={11} />
+              </button>
             )}
           </div>
 

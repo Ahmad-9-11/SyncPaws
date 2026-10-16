@@ -22,6 +22,7 @@ import type {
   PresenceState,
   SearchResult
 } from '@shared/types'
+import type { MessageActionResult } from '@shared/ipc-channels'
 import type { Logger } from '@main/logger'
 import type { ScrollStep } from './in-page-scroll'
 
@@ -201,6 +202,22 @@ export interface PlatformAdapter {
   sendMedia?(chatId: string, media: OutgoingMedia): Promise<void>
   /** Trigger native playback of an incoming voice note on the platform view. */
   playVoiceNote?(chatId: string, messageId?: string, text?: string): Promise<boolean>
+  /**
+   * Retract a message from an open conversation.
+   *
+   * Not optional, unlike the sends above: every adapter built on
+   * {@link BasePlatformAdapter} inherits a working refusal, and the refusal is a
+   * real answer rather than a missing capability — "this platform cannot do that"
+   * is something the person who asked needs to be told. Whether the affordance is
+   * offered at all is a separate question, decided up front by
+   * {@link PlatformMeta.canDeleteMessages}.
+   *
+   * `forEveryone` is a request, not an instruction: it is false for a message
+   * someone else sent, which by definition can only be deleted for this user.
+   */
+  deleteMessage(chatId: string, messageId: string, forEveryone: boolean): Promise<MessageActionResult>
+  /** Rewrite an already-sent message. Gated by {@link PlatformMeta.canEditMessages}. */
+  editMessage(chatId: string, messageId: string, text: string): Promise<MessageActionResult>
   dispose(): void
 }
 
@@ -227,12 +244,12 @@ const IN_PAGE_PRELUDE = /* js */ `
   const visible = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
   const waitFor = async (sel, timeout = 8000) => {
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    for (;;) {
       const el = typeof sel === 'function' ? sel() : $(sel);
       if (el) return el;
+      if (Date.now() - start >= timeout) return null;
       await sleep(25);
     }
-    return null;
   };
   /**
    * Poll an arbitrary predicate in-page until it returns something truthy.
@@ -677,6 +694,34 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
   async sendTyping(_chatId: string, _isTyping: boolean): Promise<void> {}
 
   /**
+   * Retract a message inside an open conversation. Default refuses; full
+   * adapters override.
+   *
+   * The refusal is the important half. Deleting is the one irreversible thing
+   * the popup can ask for, so an adapter that cannot positively identify the
+   * exact row must say so rather than act on its best guess — hence a result
+   * object instead of a throw, and hence `ok: false` being an ordinary outcome
+   * rather than an error path. The gate in {@link PlatformMeta.canDeleteMessages}
+   * keeps a menu from being offered at all where this is not overridden.
+   */
+  async deleteMessage(
+    _chatId: string,
+    _messageId: string,
+    _forEveryone: boolean
+  ): Promise<MessageActionResult> {
+    return { ok: false, error: `${this.meta.displayName} does not support deleting messages.` }
+  }
+
+  /** Rewrite an already-sent message. Default refuses; full adapters override. */
+  async editMessage(
+    _chatId: string,
+    _messageId: string,
+    _text: string
+  ): Promise<MessageActionResult> {
+    return { ok: false, error: `${this.meta.displayName} does not support editing messages.` }
+  }
+
+  /**
    * The explicit "take me to this conversation" action (the popup's per-row
    * open button, etc.): bring the platform's view on-screen, then navigate.
    * Sending deliberately does NOT go through here — see `navigateToChat`.
@@ -935,6 +980,11 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
    *
    * `elExpr` is a JS expression evaluated in the page that yields the element,
    * e.g. `pick(SEL.composer)` or `$$(SEL.row)[2]`.
+   *
+   * `timeoutMs: 0` means "look once, do not wait" — for callers that are probing
+   * rather than waiting, where a miss is an answer. It costs one evaluation and
+   * no pause at all; a small positive value would cost a 25ms poll tick to
+   * discover the same nothing.
    */
   protected async clickElement(
     elExpr: string,
@@ -1486,6 +1536,17 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     audioDataUrl: string
     /** `m:ss` claimed by the recorder, used only as a floor for the hold. */
     durationStr?: string
+    /**
+     * How long to wait for the platform's own send control after the release.
+     *
+     * Only the platforms whose recorder is *tap-to-start, tap-to-stop, then press
+     * send* have one to find, and for them it is genuinely required. A
+     * press-and-hold mic sends on the release and never renders one, so waiting
+     * the full default buys nothing and charges the user for it — the caller is
+     * expected to confirm that case against the conversation instead (see
+     * `runSendVoiceNote`), which is a strictly better witness anyway.
+     */
+    sendControlMs?: number
     label: string
   }): Promise<boolean> {
     const surface = this.surface
@@ -1548,13 +1609,19 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
       // has finished. Waiting longer buys nothing and charges every voice note
       // for it; callers with no control to find are expected to confirm against
       // the conversation instead, not to treat its absence as a failure.
+      const sendControlMs = opts.sendControlMs ?? 1200
       const spotToSend = await this.run<{ x: number; y: number } | null>(
-        `const b = await waitFor(() => (${opts.sendExpr}), 1200);
+        `const b = await waitFor(() => (${opts.sendExpr}), ${sendControlMs});
          if (!b || !visible(b)) return null;
          b.scrollIntoView({ block: 'center', inline: 'nearest' });
          await sleep(20);
          return centerOf(b);`,
-        { fallback: null, degradeOnError: false, label: `${opts.label}: await send control` }
+        {
+          fallback: null,
+          degradeOnError: false,
+          timeoutMs: sendControlMs + 2000,
+          label: `${opts.label}: await send control`
+        }
       )
       if (!spotToSend) {
         this.log.debug(`${opts.label}: no send control after the release`)

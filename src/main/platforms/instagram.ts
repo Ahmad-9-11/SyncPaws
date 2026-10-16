@@ -32,7 +32,8 @@
  * Instagram's hashed class names. Verified against Instagram web as of 2026-08.
  */
 import { PLATFORM_META } from '@shared/defaults'
-import type { ClipboardImage, OutgoingMedia, SearchResult } from '@shared/types'
+import type { MessageActionResult } from '@shared/ipc-channels'
+import type { ChatMessage, ClipboardImage, OutgoingMedia, SearchResult } from '@shared/types'
 import { fuzzyScore } from '@shared/fuzzy'
 import {
   ALL_CONTACTS_MAX,
@@ -169,6 +170,245 @@ const MEDIA_PREVIEW = [
   'img[src^="blob:"]',
   'video[src^="blob:"]'
 ] as const
+
+/**
+ * The per-message options control Instagram reveals when a DM bubble is hovered,
+ * and the menu it opens.
+ *
+ * Kept apart from {@link SEL} because these are only ever used from inside the
+ * thread, scoped to one bubble — a bare `aria-label="More"` also matches chrome
+ * elsewhere on the page, and the delete flow's whole safety argument rests on
+ * never searching wider than the message it was asked about.
+ */
+const IG_BUBBLE_MORE = [
+  'div[role="button"][aria-label="More" i]',
+  'div[role="button"][aria-label*="More options" i]',
+  'button[aria-label*="More" i]',
+  'div[role="button"][aria-label*="Options" i]',
+  'svg[aria-label*="More" i]'
+] as const
+
+/** Everything a modal or popover in Instagram offers as a pressable row. */
+const IG_POPOVER_ROW = 'div[role="menu"] div[role="button"], div[role="menu"] button, [role="menuitem"], div[role="dialog"] div[role="button"], div[role="dialog"] button'
+
+/**
+ * The words that mean "take this message back", matched against a popover row's
+ * whole text rather than by position: Instagram's menu is ordered by whether the
+ * message is yours, and a positional press would land on *Copy* the moment that
+ * ordering changed.
+ */
+const IG_DELETE_WORDS = ['unsend', 'unsend message', 'delete', 'delete message'] as const
+
+/**
+ * Why nothing happened, phrased for the person who asked.
+ *
+ * Two different truths behind one missing menu row: for your own message this is
+ * Instagram not offering the option (a build change, or a menu that never opened),
+ * for someone else's it is Instagram never having had it.
+ */
+const NO_OPTION_ERROR = {
+  outgoing: 'Instagram did not offer to unsend that message.',
+  incoming: 'Instagram does not let you delete a message someone else sent.'
+} as const
+
+/**
+ * Instagram DM rows → addressable entries, as in-page source.
+ *
+ * Shared verbatim between the scrape and the delete locator, because an id is
+ * only worth anything if it can be resolved back to the row it came from.
+ *
+ * The id is content-derived, which is what Instagram leaves us: its rendered
+ * thread carries no per-message identifier, and its hashed React classes are not
+ * something to key off. So identity is `text + direction + ordinal-among-equal`,
+ * and the ordinal is counted over **every** row in the thread rather than over
+ * the window a given caller asked for. Counting inside the window made a row's id
+ * depend on how many rows happened to sit in front of it: one new message pushed
+ * the window's start forward, dropped an earlier row, and rewrote the ids of
+ * identical messages still on screen — every React key in the thread churning for
+ * messages that had not changed.
+ *
+ * Returns entries holding the row *element*, so a caller can act on the row it
+ * found; only the serialisable fields are ever handed back across the bridge.
+ *
+ * Exported so it can be executed against a real DOM in tests — it is a pure
+ * string with no Electron dependency, and it decides what every Instagram message
+ * id the user ever sees actually means.
+ */
+export const IG_ROW_SCAN = `() => {
+  const rows = Array.from(document.querySelectorAll('div[role="listitem"], div[role="row"], div[role="gridcell"], div.x1n2onr6 div[dir="auto"]'));
+  const occurrences = new Map();
+  const entries = [];
+  for (const r of rows) {
+    const textEl = r.querySelector('span[dir="auto"], div[dir="auto"]') || r;
+    const rawText = (textEl ? textEl.textContent : '').trim();
+    if (!rawText || rawText.length > 500) continue;
+    const lower = rawText.toLowerCase();
+    if (lower === 'seen' || lower.startsWith('seen ')) continue;
+    const isOut = r.classList.contains('x1lliihq') || !!r.closest('div[style*="justify-content: flex-end"], div[style*="align-items: flex-end"]') || r.style.textAlign === 'right';
+    const contentKey = rawText + '_' + (isOut ? 'out' : 'in');
+    const nth = (occurrences.get(contentKey) || 0) + 1;
+    occurrences.set(contentKey, nth);
+    entries.push({
+      el: r,
+      text: rawText,
+      isOut: isOut,
+      id: 'ig-dom-' + (contentKey + '_' + nth).replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 120)
+    });
+  }
+  return entries;
+}`
+
+/**
+ * One Instagram delete, as a single in-page script.
+ *
+ * Module-level and exported so it can be executed against a real DOM in tests,
+ * the same way `IG_ROW_SCAN` is: it is the string that actually ships, and what
+ * it refuses to do is as much a part of the contract as what it does.
+ *
+ * The whole action is one script on purpose. Splitting it across host round trips
+ * would open a window in which a new message or a scroll shifts the thread
+ * between "found that row" and "pressed its menu" — and every coordinate in here
+ * is measured from a row found moments earlier, so in that window the press lands
+ * on whatever moved into its place.
+ *
+ * Two ways in, matching the two kinds of id the popup can hold:
+ *  - `messageId` set: an `ig-dom-…` id, recomputed by the shared scan and matched
+ *    exactly. This is the strong path — the id *is* the row's content, so a match
+ *    cannot be stale.
+ *  - `messageId` empty: an id from Instagram's own API, which the rendered thread
+ *    carries nowhere. The row is matched on `text` + `isOutgoing`, counting
+ *    `fromEnd` back from the newest so one of two identical messages still
+ *    resolves to the right one of the two.
+ *
+ * Nothing happens without a row. Nothing is reported as done until the thread no
+ * longer holds that message.
+ */
+export function igDeleteScript(opts: {
+  /** `ig-dom-…` id to match exactly, or `''` to match on content instead. */
+  messageId: string
+  text: string
+  isOutgoing: boolean
+  /** How many messages *newer* than this one carry the same text and direction. */
+  fromEnd: number
+}): string {
+  const noOption = (isOut: boolean): string =>
+    JSON.stringify(isOut ? NO_OPTION_ERROR.outgoing : NO_OPTION_ERROR.incoming)
+  return `const scanRows = ${IG_ROW_SCAN};
+       const wantId = ${JSON.stringify(opts.messageId)};
+       const wantText = ${JSON.stringify(opts.text)};
+       const wantOut = ${JSON.stringify(opts.isOutgoing)};
+       const fromEnd = ${JSON.stringify(opts.fromEnd)};
+
+       const entries = scanRows();
+       const target = (() => {
+         if (wantId) {
+           for (const e of entries) if (e.id === wantId) return e;
+           return null;
+         }
+         const matches = entries.filter((e) => e.text === wantText && e.isOut === wantOut);
+         const idx = matches.length - 1 - fromEnd;
+         return idx >= 0 && idx < matches.length ? matches[idx] : null;
+       })();
+       if (!target) {
+         return { ok: false, error: 'That message is not on screen in Instagram right now.' };
+       }
+
+       const row = target.el;
+       const sameSig = (e) => e.text === target.text && e.isOut === target.isOut;
+       const countOf = (list) => list.filter(sameSig).length;
+       const before = countOf(entries);
+
+       const fire = (el, type, pt) => {
+         try {
+           const Ctor = type.indexOf('pointer') === 0 && window.PointerEvent ? window.PointerEvent : MouseEvent;
+           el.dispatchEvent(new Ctor(type, {
+             bubbles: true, cancelable: true, view: window, composed: true,
+             clientX: pt.x, clientY: pt.y, button: 0,
+             buttons: (type === 'mousedown' || type === 'pointerdown') ? 1 : 0
+           }));
+         } catch (e) {}
+       };
+       const at = (el) => centerOf(el) || { x: 0, y: 0 };
+       const hover = (el) => { const p = at(el); for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove']) fire(el, t, p); };
+       const press = (el) => { const p = at(el); for (const t of ['pointerover', 'mouseover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) fire(el, t, p); };
+
+       const r0 = row.getBoundingClientRect();
+       const stillThere = () => row.isConnected && Math.abs(row.getBoundingClientRect().top - r0.top) < 2;
+
+       // Instagram only reveals a bubble's options button while it is hovered.
+       hover(row);
+       const MORE = ${JSON.stringify(IG_BUBBLE_MORE)};
+       let more = null;
+       let node = row;
+       for (let i = 0; i < 6 && node && node !== document.body; i++) {
+         // Never search a subtree holding more than one known message: that is the
+         // whole difference between this message's options button and the one
+         // belonging to the message above it.
+         if (entries.filter((e) => node === e.el || node.contains(e.el)).length > 1) break;
+         const btn = pick(MORE, node);
+         if (btn && visible(btn)) { more = btn; break; }
+         node = node.parentElement;
+       }
+       if (!more) return { ok: false, error: ${noOption(opts.isOutgoing)} };
+       if (!stillThere()) {
+         return { ok: false, error: 'The conversation moved while SyncPaws was reaching for this message, so it stopped.' };
+       }
+
+       press(more);
+
+       const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+       const WORDS = ${JSON.stringify(IG_DELETE_WORDS)};
+       const ROWS = ${JSON.stringify(IG_POPOVER_ROW)};
+       const menuItem = () => {
+         for (const el of $$(ROWS)) {
+           if (!visible(el)) continue;
+           if (WORDS.indexOf(norm(el.textContent)) >= 0) return el;
+         }
+         return null;
+       };
+       const item = await waitUntil(menuItem, 1500, 40);
+       if (!item) {
+         // Put the menu away rather than leaving the chat with a stray popover.
+         if (document.body) press(document.body);
+         return { ok: false, error: ${noOption(opts.isOutgoing)} };
+       }
+
+       const gone = () => countOf(scanRows()) < before;
+
+       // Captured here, immediately before the row is pressed, because the
+       // question the confirm search asks is "which popovers already existed when
+       // this was pressed?" — and the menu itself is one of them. A menu whose
+       // own row survived the press is not a confirmation dialog, and pressing
+       // the same row a second time is not one either.
+       const popoversBefore = Array.from(document.querySelectorAll('[role="dialog"], [role="menu"]'));
+       press(item);
+       if (await waitUntil(gone, 1200, 60)) return { ok: true };
+
+       // Instagram asks before it unsends. Only a popover that was *not* already
+       // on screen when the row was pressed can be that question — unless the
+       // menu was swapped out in place, in which case the row is detached and the
+       // popover that replaced it is exactly what we are looking for.
+       const confirmBtn = () => {
+         const popovers = Array.from(document.querySelectorAll('[role="dialog"], [role="menu"]'));
+         for (const p of popovers) {
+           if (!visible(p)) continue;
+           if (item.isConnected && popoversBefore.some((b) => b === p || b.contains(p))) continue;
+           for (const el of p.querySelectorAll('div[role="button"], button, [role="menuitem"]')) {
+             if (!visible(el)) continue;
+             if (WORDS.indexOf(norm(el.textContent)) >= 0) return el;
+           }
+         }
+         return null;
+       };
+       const confirm = await waitUntil(confirmBtn, 1500, 50);
+       if (!confirm) {
+         if (await waitUntil(gone, 1500, 60)) return { ok: true };
+         return { ok: false, error: 'Instagram did not confirm the delete, and the message is still there.' };
+       }
+       press(confirm);
+       if (await waitUntil(gone, 5000, 80)) return { ok: true };
+       return { ok: false, error: 'Instagram did not remove the message. Nothing was deleted here.' };`
+}
 
 export class InstagramAdapter extends BasePlatformAdapter {
   /**
@@ -911,7 +1151,7 @@ export class InstagramAdapter extends BasePlatformAdapter {
   }
 
   /** Fetch recent messages from an Instagram thread. */
-  override async getChatMessages(chatId: string, limit = 35): Promise<import('@shared/types').ChatMessage[]> {
+  override async getChatMessages(chatId: string, limit = 35): Promise<ChatMessage[]> {
     if (!(await this.isLoggedIn())) return []
 
     // A send owns the page while it runs; the poll waits rather than interleaving
@@ -973,30 +1213,26 @@ export class InstagramAdapter extends BasePlatformAdapter {
 
       // Fallback: If API did not return, navigate if needed and scrape
       if (surfaceUrlMatches(this.surface?.getURL(), chatId)) {
-        return await this.run<import('@shared/types').ChatMessage[]>(
+        return await this.run<ChatMessage[]>(
           // `return` is mandatory — see the note in openThread. Without it this whole
           // fallback resolved to undefined, so when the private API was unavailable the
           // thread rendered empty rather than falling back to the scraped DOM.
           `return (() => {
-             const rows = Array.from(document.querySelectorAll('div[role="listitem"], div[role="row"], div[role="gridcell"], div.x1n2onr6 div[dir="auto"]'));
+             // Row identity comes from IG_ROW_SCAN, shared verbatim with the delete
+             // locator so an id minted here can always be resolved back to its row.
+             const scanRows = ${IG_ROW_SCAN};
+             const entries = scanRows();
              const out = [];
-             // How many times each content signature has been seen in this pass — the
-             // id suffix, so two identical consecutive messages stay distinct without
-             // the id depending on absolute position.
-             const occurrences = new Map();
              const isTypingNow = (() => {
                const h = document.querySelector('header, div[role="navigation"]');
                const hText = (h ? h.textContent : '') || '';
                return hText.toLowerCase().includes('typing') || !!document.querySelector('div[aria-label*="typing" i]');
              })();
 
-             for (const r of rows.slice(-${Math.max(1, limit * 2)})) {
-               const textEl = r.querySelector('span[dir="auto"], div[dir="auto"]') || r;
-               const rawText = (textEl ? textEl.textContent : '').trim();
-               if (!rawText || rawText.length > 500) continue;
-               if (rawText.toLowerCase() === 'seen' || rawText.toLowerCase().startsWith('seen ')) continue;
-
-               const isOut = r.classList.contains('x1lliihq') || !!r.closest('div[style*="justify-content: flex-end"], div[style*="align-items: flex-end"]') || r.style.textAlign === 'right';
+             for (const entry of entries.slice(-${Math.max(1, limit)})) {
+               const r = entry.el;
+               const rawText = entry.text;
+               const isOut = entry.isOut;
 
                // Only ever report a time Instagram actually rendered. A synthesised one
                // recomputed on every poll would tick upward in the UI forever.
@@ -1010,18 +1246,8 @@ export class InstagramAdapter extends BasePlatformAdapter {
                  if (/^\\d{1,2}:\\d{2}(?:\\s*[AP]M)?$/i.test(tt)) timeString = tt;
                }
 
-               // Stable identity: a Date.now() suffix minted a fresh React key on every
-               // poll, remounting the whole thread ~50x a minute. The occurrence suffix
-               // (rather than the absolute position this used to use) keeps two identical
-               // consecutive messages distinct while leaving every id unchanged when the
-               // scrape window shifts — a positional suffix rewrote every key the moment
-               // a new message arrived, remounting the thread and making bubbles jump.
-               const contentKey = rawText + '_' + (isOut ? 'out' : 'in');
-               const nth = (occurrences.get(contentKey) || 0) + 1;
-               occurrences.set(contentKey, nth);
-               const idSeed = contentKey + '_' + nth;
                out.push({
-                 id: 'ig-dom-' + idSeed.replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 120),
+                 id: entry.id,
                  text: rawText,
                  isOutgoing: isOut,
                  type: 'text',
@@ -1032,7 +1258,7 @@ export class InstagramAdapter extends BasePlatformAdapter {
                  isTyping: isTypingNow
                });
              }
-             return out.slice(-${Math.max(1, limit)});
+             return out;
            })()`,
           { fallback: [], degradeOnError: false, label: 'instagram: dom scrape getChatMessages' }
         )
@@ -1052,6 +1278,131 @@ export class InstagramAdapter extends BasePlatformAdapter {
        }`,
       { fallback: undefined, degradeOnError: false, label: 'instagram: send typing' }
     )
+  }
+
+  /**
+   * Retract a message on Instagram.
+   *
+   * Instagram's own affordance is **Unsend**, and it exists only for your own
+   * messages — the web client has never let you remove someone else's from your
+   * side. A request to delete an incoming one therefore fails with that as its
+   * reason, rather than being answered by some other menu row that happens to be
+   * nearby.
+   *
+   * The row is found from an id recomputed in the page by the same scan that
+   * minted it (see {@link IG_ROW_SCAN}). Where the id did not come from that scan
+   * — the common case, since it is the private API that normally feeds the popup
+   * — the row is located by the message's own text and direction, counted back
+   * from the newest, so one of two identical repeated messages still resolves to
+   * the right one of the two. If neither resolves, nothing is pressed.
+   */
+  override async deleteMessage(
+    chatId: string,
+    messageId: string,
+    forEveryone: boolean
+  ): Promise<MessageActionResult> {
+    if (!(await this.isLoggedIn())) return { ok: false, error: 'Instagram is not signed in.' }
+    await this.waitForSendIdle(3000)
+    if (this.isSending()) return { ok: false, error: 'A message is being sent — try again in a moment.' }
+
+    return this.withSendPriority(async () => {
+      try {
+        // The thread has to be the one on screen before anything is aimed at it:
+        // every row this script can see belongs to whatever thread is mounted.
+        if (!surfaceUrlMatches(this.surface?.getURL(), chatId)) {
+          await this.navigateToChat(chatId)
+        }
+        const ready = await this.run<boolean>(
+          `return !!(await waitFor(() => pick(${this.q(SEL.composer)}), 6000));`,
+          { fallback: false, degradeOnError: false, timeoutMs: 8000, label: 'instagram: await thread' }
+        )
+        if (!ready) return { ok: false, error: 'Could not open that conversation in Instagram.' }
+
+        // Two kinds of id reach here, and they need different locators: the DOM
+        // scrape mints `ig-dom-…`, which the shared scan reproduces exactly, while
+        // an id from Instagram's own API is a real item id the rendered thread
+        // carries nowhere — so that one is matched on its content instead.
+        let wantId = ''
+        let wantText = ''
+        let wantOut = forEveryone
+        let fromEnd = 0
+
+        if (messageId.startsWith('ig-dom-')) {
+          wantId = messageId
+        } else {
+          const located = await this.locateThreadMessage(chatId, messageId)
+          if (!located) return { ok: false, error: 'That message is no longer in this conversation.' }
+          wantText = located.text
+          wantOut = located.isOutgoing
+          fromEnd = located.fromEnd
+        }
+
+        const outcome = await this.run<{ ok: boolean; error?: string }>(
+          igDeleteScript({ messageId: wantId, text: wantText, isOutgoing: wantOut, fromEnd }),
+          {
+            fallback: { ok: false, error: 'Instagram did not respond.' },
+            degradeOnError: false,
+            timeoutMs: 20000,
+            label: 'instagram: delete message'
+          }
+        )
+
+        if (outcome.ok) this.log.info(`deleted a message in ${chatId}`)
+        else this.log.debug(`did not delete a message in ${chatId}: ${outcome.error}`)
+        return outcome
+      } catch (err) {
+        this.log.warn(`instagram: could not delete a message in ${chatId}`, err)
+        return { ok: false, error: 'Something went wrong while deleting. Nothing was removed.' }
+      }
+    })
+  }
+
+  /**
+   * What a thread message's item id refers to, as the thread itself reports it.
+   *
+   * Read back from the thread payload rather than from a cached copy: the popup
+   * shows what that API last returned, so re-reading it is the only way to be sure
+   * the text and direction the row gets matched on are the ones the user was
+   * actually looking at. `fromEnd` counts the messages *after* this one carrying
+   * the same text and direction — which is what tells one of two identical
+   * messages from the other, without the id ever leaving this function.
+   */
+  private async locateThreadMessage(
+    chatId: string,
+    messageId: string
+  ): Promise<{ text: string; isOutgoing: boolean; fromEnd: number } | null> {
+    const threadId = await this.resolveThreadId(chatId)
+    if (!threadId) return null
+    const payload = await this.fetchJson(
+      `/api/v1/direct_v2/threads/${encodeURIComponent(threadId)}/?limit=60`,
+      'instagram: locate message'
+    )
+    if (!payload) return null
+    const myId = await this.getMyUserId()
+    const items = parseThreadMessagesPayload(payload, myId)
+    const index = items.findIndex((m) => m.id === messageId)
+    if (index < 0) return null
+    const target = items[index]
+    const fromEnd = items
+      .slice(index + 1)
+      .filter((m) => m.text === target.text && m.isOutgoing === target.isOutgoing).length
+    return { text: target.text, isOutgoing: target.isOutgoing, fromEnd }
+  }
+
+  /** The thread id a popup `chatId` refers to, or null when it cannot be resolved. */
+  private async resolveThreadId(chatId: string): Promise<string | null> {
+    let threadId = chatId.replace(/^\/direct\/t\//, '').replace(/\/$/, '')
+    if (chatId.startsWith('user:')) {
+      const uid = await this.resolveUserId(chatId.slice('user:'.length))
+      if (!uid) return null
+      const payload = await this.fetchJson(
+        `/api/v1/direct_v2/threads/get_by_participants/?recipient_users=${encodeURIComponent(`[${uid}]`)}`,
+        'instagram: resolve thread'
+      )
+      threadId = parseThreadIdPayload(payload) || ''
+    }
+    if (!threadId || threadId.startsWith('user:')) return null
+    return threadId
   }
 
   override dispose(): void {

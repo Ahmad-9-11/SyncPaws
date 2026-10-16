@@ -29,6 +29,7 @@ import { PLATFORM_META } from '@shared/defaults'
 import { stripUnreadBadge } from '@shared/contact-index'
 import { parseChatListTime, resolveChatListTimes } from '@shared/recency'
 import type { ChatMessage, ClipboardImage, OutgoingMedia, SearchResult } from '@shared/types'
+import type { MessageActionResult } from '@shared/ipc-channels'
 import {
   ALL_CONTACTS_MAX,
   ALL_CONTACTS_TIMEOUT_MS,
@@ -222,6 +223,26 @@ const CHAT_SCROLL_ROOTS = [
 
 /** A message bubble, as WhatsApp Web renders one. */
 const MESSAGE_ROWS = 'div.message-out, div.message-in, div[data-id^="true_"], div[data-id^="false_"], [data-testid="msg-container"]'
+
+/**
+ * Where WhatsApp's per-message menu items live, and the labels that select them.
+ *
+ * Matched on the item's *whole* normalised text rather than by position or
+ * `data-icon`, because the menu's contents vary by build and by message type
+ * (a text message offers Reply/Forward/Star where a voice note does not) — the
+ * index of "Delete" is not stable, but its label is.
+ */
+const MENU_ITEM = '[role="menuitem"], [role="button"], li, button'
+
+/** Bubble-relative, so a hover can only reveal the menu for the row it targets. */
+const MESSAGE_CHEVRON = [
+  '[data-icon="down-context"]',
+  '[data-icon="ic-down-context"]',
+  '[data-icon="menu-down"]',
+  'div[role="button"][aria-label*="Context menu" i]',
+  '[aria-label*="Context menu" i]',
+  'div[role="button"][aria-label*="Menu" i]'
+] as const
 
 /**
  * How far back the scroll-back walk will go, and for how long.
@@ -558,6 +579,193 @@ interface ScrapedMessage extends ChatMessage {
   mediaCached?: boolean
 }
 
+/**
+ * Open one message's own action menu, as in-page source.
+ *
+ * Three things about this script are deliberate:
+ *
+ *  1. It locates the row by WhatsApp's own `data-id`, the same value the
+ *     scrape stored as `ChatMessage.id`, so an id always resolves back to the
+ *     row it came from. A synthesized content key (`wa-…`) names a *kind* of
+ *     message, not one row, and is refused outright — a mis-aimed delete is the
+ *     one mistake SyncPaws cannot undo.
+ *  2. Hover is dispatched as a full pointer/mouse sequence rather than
+ *     `mouseenter` alone. React's synthetic hover is driven by `mouseover`, and
+ *     WhatsApp's chevron only exists in the layout once it has fired.
+ *  3. Right-click is kept as a second route to the same menu. The hover chevron
+ *     is what the user sees in the real app, but it is not always reachable by
+ *     synthetic events, and the context menu carries the same Delete/Edit items.
+ *
+ * Module-level and exported so it can be executed against a real DOM in tests —
+ * it is the string that actually ships, and what it refuses to do is as much a
+ * part of the contract as what it does.
+ */
+export function waMenuScript(opts: {
+  chatId: string
+  messageId: string
+  /** Normalised labels that identify the menu item to press. */
+  words: readonly string[]
+}): string {
+  return `const main = document.querySelector('#main') || document.querySelector('[data-testid="conversation-panel-wrapper"]');
+     if (!main) return { ok: false, error: 'The conversation is not open in WhatsApp.' };
+     if (!(${OPEN_CHAT_EXPR(opts.chatId)})) return { ok: false, error: 'A different chat is open in WhatsApp.' };
+
+     const want = ${JSON.stringify(opts.messageId)};
+     if (!/^(true|false)_/.test(want)) {
+       return { ok: false, error: 'SyncPaws cannot pin this message to a row on the page, so it will not risk touching it.' };
+     }
+
+     const findByDataId = (id) => {
+       const nodes = document.querySelectorAll('[data-id]');
+       for (const el of nodes) if (el.getAttribute('data-id') === id) return el;
+       return null;
+     };
+     const bubbleFor = (id) => {
+       const el = findByDataId(id);
+       return el ? (el.closest('.message-out, .message-in') || el) : null;
+     };
+     const rectOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.left, y: r.top, h: r.height }; };
+
+     const row = bubbleFor(want);
+     if (!row) return { ok: false, error: 'That message is not on screen in WhatsApp right now.' };
+     // Anchored where the row was when we found it. Every route below clicks
+     // something measured from this row, so if the thread shifts underneath us
+     // — a new message, a scroll — the coordinates are aimed at whatever moved
+     // into that spot, which may be someone else's message.
+     const anchor = rectOf(row);
+     const stable = () => {
+       const el = bubbleFor(want);
+       if (!el) return true;
+       const r = rectOf(el);
+       return Math.abs(r.x - anchor.x) < 2 && Math.abs(r.y - anchor.y) < 2 && Math.abs(r.h - anchor.h) < 2;
+     };
+
+     const fire = (el, type, pt) => {
+       try {
+         const Ctor = type.indexOf('pointer') === 0 && window.PointerEvent ? window.PointerEvent : MouseEvent;
+         el.dispatchEvent(new Ctor(type, {
+           bubbles: true, cancelable: true, view: window, composed: true,
+           clientX: pt.x, clientY: pt.y, button: 0,
+           buttons: (type === 'mousedown' || type === 'pointerdown') ? 1 : 0
+         }));
+       } catch (e) {}
+     };
+     const hover = (el) => {
+       const pt = centerOf(el) || { x: 0, y: 0 };
+       for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove']) fire(el, t, pt);
+     };
+     const press = (el) => {
+       const pt = centerOf(el) || { x: 0, y: 0 };
+       for (const t of ['pointerover', 'mouseover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) fire(el, t, pt);
+     };
+
+     // WhatsApp wraps menu labels in nested spans and appends shortcut hints,
+     // so compare on letters and single spaces rather than on raw text.
+     const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+     const WORDS = ${JSON.stringify(opts.words)};
+     const findItem = () => {
+       const nodes = document.querySelectorAll(${JSON.stringify(MENU_ITEM)});
+       for (const el of nodes) {
+         if (!visible(el)) continue;
+         if (WORDS.indexOf(norm(el.textContent)) >= 0) return el;
+       }
+       return null;
+     };
+
+     // Route 1 — the hover chevron, which is what the real app shows.
+     hover(row);
+     const chevron = await waitUntil(() => pick(${JSON.stringify(MESSAGE_CHEVRON)}, row), 700, 40);
+     let item = null;
+     if (chevron) {
+       if (!stable()) return { ok: false, error: 'The conversation moved while SyncPaws was reaching for this message, so it stopped.' };
+       press(chevron);
+       item = await waitUntil(findItem, 900, 40);
+     }
+
+     // Route 2 — right-click. One event instead of reveal-then-click, and it
+     // opens the same set of actions.
+     if (!item) {
+       if (!stable()) return { ok: false, error: 'The conversation moved while SyncPaws was reaching for this message, so it stopped.' };
+       const pt = centerOf(row) || { x: 0, y: 0 };
+       try {
+         row.dispatchEvent(new MouseEvent('contextmenu', {
+           bubbles: true, cancelable: true, view: window, composed: true,
+           clientX: pt.x, clientY: pt.y, button: 2
+         }));
+       } catch (e) {}
+       item = await waitUntil(findItem, 1000, 40);
+     }
+
+     if (!item) return { ok: false, error: 'WhatsApp did not offer its message menu. Open the chat in WhatsApp and try again.' };
+     press(item);
+     return { ok: true, opened: true };`
+}
+
+/**
+ * Answer WhatsApp's "delete for everyone / delete for me" question, as in-page
+ * source.
+ *
+ * Only the button the user actually asked for is pressed — if the build offers
+ * the narrower option alone, the action reports why rather than quietly doing
+ * something else that happens to contain the same word. Success is the bubble
+ * leaving WhatsApp's own DOM, never the keystroke that was meant to cause it.
+ */
+export function waDeleteConfirmScript(opts: { messageId: string; forEveryone: boolean }): string {
+  return `const findById = (id) => { const nodes = document.querySelectorAll('[data-id]');
+     for (const el of nodes) if (el.getAttribute('data-id') === id) return el; return null; };
+   const bubbleFor = (id) => { const el = findById(id); return el ? (el.closest('.message-out, .message-in') || el) : null; };
+   const want = ${JSON.stringify(opts.messageId)};
+   const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+   const byWord = (word) => {
+     const nodes = document.querySelectorAll(${JSON.stringify(MENU_ITEM)});
+     for (const el of nodes) {
+       if (!visible(el)) continue;
+       if (norm(el.textContent) === word) return el;
+     }
+     return null;
+   };
+   const fire = (el) => {
+     const c = centerOf(el) || { x: 0, y: 0 };
+     for (const t of ['pointerover', 'mouseover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+       try { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window, composed: true, clientX: c.x, clientY: c.y, button: 0, buttons: (t === 'mousedown') ? 1 : 0 })); } catch (e) {}
+     }
+   };
+   const WANT_WORD = ${JSON.stringify(opts.forEveryone ? 'delete for everyone' : 'delete for me')};
+   const OTHER_WORD = ${JSON.stringify(opts.forEveryone ? 'delete for me' : '')};
+
+   const target = await waitUntil(() => byWord(WANT_WORD), 2500, 50);
+   if (!target) {
+     if (OTHER_WORD && await waitUntil(() => byWord(OTHER_WORD), 150, 50)) {
+       return { ok: false, error: 'WhatsApp only lets this one be deleted for you — it is past the window for everyone.' };
+     }
+     // No dialog at all: this build (or this message) deletes in one step.
+     if (await waitUntil(() => !bubbleFor(want), 1200, 60)) return { ok: true };
+     return { ok: false, error: 'WhatsApp did not ask to confirm, and the message is still there.' };
+   }
+   fire(target);
+   if (await waitUntil(() => !bubbleFor(want), 5000, 80)) return { ok: true };
+   return { ok: false, error: 'WhatsApp did not remove the message. Nothing was deleted here.' };`
+}
+
+/**
+ * Confirm an edit landed, as in-page source.
+ *
+ * The bubble's own text is the evidence: WhatsApp renders the new body into the
+ * same `data-id` row, so waiting for it to hold `next` is a statement about the
+ * message rather than about the Enter key that was pressed at it.
+ */
+export function waEditVerifyScript(opts: { messageId: string; next: string }): string {
+  return `const want = ${JSON.stringify(opts.messageId)};
+   const next = ${JSON.stringify(opts.next)};
+   const findByDataId = (id) => { const nodes = document.querySelectorAll('[data-id]');
+     for (const el of nodes) if (el.getAttribute('data-id') === id) return el; return null; };
+   const held = () => {
+     const el = findByDataId(want);
+     return !!(el && (el.textContent || '').includes(next));
+   };
+   return Boolean(await waitUntil(held, 5000, 80));`
+}
+
 export class WhatsAppAdapter extends BasePlatformAdapter {
   /**
    * message id → media data URL already handed to the popup. Voice notes and
@@ -828,6 +1036,146 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
     const live = this.attachCachedMedia(scraped)
     if (scraped.length > 0) this.scheduleHistoryWalk(chatId)
     return this.withHistory(chatId, live)
+  }
+
+  /**
+   * Delete one message.
+   *
+   * Success is only reported on evidence — the bubble is gone from WhatsApp's
+   * own DOM — never on "the menu item was clicked". A click that lands on a
+   * mis-aimed row is exactly the failure this guards, and reporting it as done
+   * would be the worst possible answer.
+   */
+  override async deleteMessage(
+    chatId: string,
+    messageId: string,
+    forEveryone: boolean
+  ): Promise<MessageActionResult> {
+    if (!(await this.isLoggedIn())) {
+      return { ok: false, error: 'WhatsApp is not signed in.' }
+    }
+    // Opening a menu drives the same page a send needs; a send is what the user
+    // is actually waiting on, so it keeps the page to itself.
+    await this.waitForSendIdle(3000)
+    if (this.isSending()) {
+      return { ok: false, error: 'A message is being sent — try again in a moment.' }
+    }
+
+    return this.withSendPriority(async () => {
+      try {
+        if (!(await this.chatIsOpen(chatId))) {
+          await this.navigateToChat(chatId)
+          if (!(await this.awaitChatOpen(chatId, 6000))) {
+            return { ok: false, error: `Could not open the chat in WhatsApp.` }
+          }
+        }
+
+        const opened = await this.run<{ ok: boolean; error?: string }>(
+          waMenuScript({ chatId, messageId, words: ['delete', 'delete message'] }),
+          { fallback: { ok: false, error: 'WhatsApp did not respond.' }, degradeOnError: false, label: 'whatsapp: open message menu' }
+        )
+        if (!opened.ok) return { ok: false, error: opened.error }
+
+        // WhatsApp asks which delete you meant. Pick the one the user asked for;
+        // if the build only offers the narrower one, say so rather than quietly
+        // doing something else with the same word in it.
+        const outcome = await this.run<{ ok: boolean; error?: string }>(
+          waDeleteConfirmScript({ messageId, forEveryone }),
+          { fallback: { ok: false, error: 'WhatsApp did not respond.' }, degradeOnError: false, label: 'whatsapp: delete message' }
+        )
+
+        if (outcome.ok) this.log.info(`deleted a message in ${chatId}`)
+        else this.log.debug(`did not delete a message in ${chatId}: ${outcome.error}`)
+        return outcome
+      } catch (err) {
+        this.log.warn(`whatsapp: could not delete a message in ${chatId}`, err)
+        return { ok: false, error: 'Something went wrong while deleting. Nothing was removed.' }
+      }
+    })
+  }
+
+  /**
+   * Rewrite an already-sent message.
+   *
+   * Two steps, because WhatsApp's own edit flow is two steps: choosing *Edit
+   * message* puts the old text into WhatsApp's composer, and submitting it is a
+   * send. The first step is the atomic menu script; the second goes through the
+   * ordinary composer. Verification is on the outcome — the bubble's own text
+   * changing — not on the keystrokes in between.
+   */
+  override async editMessage(
+    chatId: string,
+    messageId: string,
+    text: string
+  ): Promise<MessageActionResult> {
+    const next = text.trim()
+    if (!next) return { ok: false, error: 'An edited message cannot be empty.' }
+    if (!(await this.isLoggedIn())) {
+      return { ok: false, error: 'WhatsApp is not signed in.' }
+    }
+    await this.waitForSendIdle(3000)
+    if (this.isSending()) {
+      return { ok: false, error: 'A message is being sent — try again in a moment.' }
+    }
+
+    return this.withSendPriority(async () => {
+      try {
+        if (!(await this.chatIsOpen(chatId))) {
+          await this.navigateToChat(chatId)
+          if (!(await this.awaitChatOpen(chatId, 6000))) {
+            return { ok: false, error: 'Could not open the chat in WhatsApp.' }
+          }
+        }
+
+        const opened = await this.run<{ ok: boolean; error?: string }>(
+          waMenuScript({ chatId, messageId, words: ['edit', 'edit message'] }),
+          { fallback: { ok: false, error: 'WhatsApp did not respond.' }, degradeOnError: false, label: 'whatsapp: open edit menu' }
+        )
+        if (!opened.ok) return { ok: false, error: opened.error }
+
+        // WhatsApp pre-fills its composer with the message being edited. That is
+        // the only thing that tells us the menu item took, and it is worth
+        // waiting for: typing into a composer that is *not* in edit mode would
+        // send a brand new message instead of changing this one.
+        const inEditMode = await this.run<boolean>(
+          `const el = pick(${this.q(SEL.composer)});
+           if (!el) return false;
+           return Boolean(await waitUntil(() => readField(el).trim().length > 0, 3000, 50));`,
+          { fallback: false, degradeOnError: false, label: 'whatsapp: awaiting edit mode' }
+        )
+        if (!inEditMode) {
+          // Put the menu away rather than leaving the chat with a stray open menu.
+          await this.pressKey('Escape')
+          return { ok: false, error: 'WhatsApp did not open that message for editing.' }
+        }
+
+        const typed = await this.fillField({
+          selectors: SEL.composer,
+          text: next,
+          timeoutMs: 4000,
+          label: 'whatsapp: edit message text'
+        })
+        if (!typed) {
+          await this.pressKey('Escape')
+          return { ok: false, error: 'Could not put the new text into WhatsApp’s message box.' }
+        }
+        await this.pressKey('Enter')
+
+        const applied = await this.run<boolean>(
+          waEditVerifyScript({ messageId, next }),
+          { fallback: false, degradeOnError: false, label: 'whatsapp: verify edit' }
+        )
+
+        if (applied) this.log.info(`edited a message in ${chatId}`)
+        else this.log.debug(`did not edit a message in ${chatId}`)
+        return applied
+          ? { ok: true }
+          : { ok: false, error: 'WhatsApp did not take the change. The message is unchanged here.' }
+      } catch (err) {
+        this.log.warn(`whatsapp: could not edit a message in ${chatId}`, err)
+        return { ok: false, error: 'Something went wrong while editing. The message is unchanged.' }
+      }
+    })
   }
 
   /**
@@ -1668,12 +2016,14 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       //    separate existence probe meant this (heaviest) DOM query ran twice on
       //    every send, and paid a round trip to be told "no".
       //
-      //    `timeoutMs: 1` is deliberate and load-bearing: clickElement waits for
+      //    `timeoutMs: 0` is deliberate and load-bearing: clickElement waits for
       //    the element until its timeout, and this is a *probe*, not a wait. A
-      //    generous value here would stall every send by that much in the common
-      //    case, where the row simply is not in the DOM (WhatsApp's list is
-      //    virtualised). One check now, no spinning — exactly the old semantics.
-      if (await this.clickElement(FIND_ROW_EXPR(chatId), { timeoutMs: 1, label: 'whatsapp: click visible chat' })) {
+      //    positive value here — even 1 — buys a 25ms poll tick to be told what
+      //    it already knows, on every send, in the common case where the row
+      //    simply is not in the DOM (WhatsApp's list is virtualised). Zero is
+      //    "evaluate once, do not spin": exactly the old semantics, minus the
+      //    tick.
+      if (await this.clickElement(FIND_ROW_EXPR(chatId), { timeoutMs: 0, label: 'whatsapp: click visible chat' })) {
         if (await this.awaitChatOpen(chatId, 2500)) return
       }
 
@@ -1859,6 +2209,13 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
       sendExpr: PTT_SEND,
       audioDataUrl,
       durationStr,
+      // WhatsApp's mic is press-and-hold: the release *is* the send, and no send
+      // control is ever rendered for it. The full wait would be 1.2 seconds of
+      // dead time after every single voice note, right at the point the user is
+      // watching for their message to appear — so it is cut to a beat long enough
+      // to catch a control that somehow did render, and the note itself is
+      // confirmed from the thread a moment later either way.
+      sendControlMs: 250,
       label: 'wa-vn'
     })
     if (recorded) return
@@ -1930,8 +2287,14 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
    * The poll runs inside the page rather than as a host-side loop, because the
    * wait is the one part of a voice-note send that is measured in seconds: a
    * round trip per tick would pay the IPC and script-parse cost of a whole
-   * scrape every 250ms, on the thread WhatsApp is using to upload the note.
+   * scrape every tick, on the thread WhatsApp is using to upload the note.
    * One round trip total, and it returns the moment the bubble appears.
+   *
+   * 120ms between ticks rather than 250: this is the *last* thing between the
+   * user releasing the mic and seeing their note in the thread, so a quarter of
+   * a second of granularity was a quarter of a second of the note looking like it
+   * had not sent. The count is a bounded DOM query, cheap enough to run twice as
+   * often.
    */
   private async awaitNewOutgoingBubble(
     _chatId: string,
@@ -1949,7 +2312,7 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
          }
          return n;
        };
-       return Boolean(await waitUntil(() => count() > ${baseline}, ${timeoutMs}, 250));`,
+       return Boolean(await waitUntil(() => count() > ${baseline}, ${timeoutMs}, 120));`,
       {
         fallback: false,
         degradeOnError: false,
@@ -2173,22 +2536,35 @@ export class WhatsAppAdapter extends BasePlatformAdapter {
    * clear before new text is typed, or the two runs concatenate — and taking it
    * here rather than as a following `settle()` call saves a host round trip on
    * the critical path of every send. Cleanup calls pass 0.
+   *
+   * The pause is only waited out when the box actually held something. Sends
+   * almost always arrive here with it already empty — the previous navigation's
+   * own cleanup ended by clearing it — and an empty box has no *text* clear for
+   * WhatsApp's Lexical handler to process, which is the only thing the pause
+   * exists for. Skipping it removes 80ms of dead time from the critical path of
+   * every send after the first. Gating on the box rather than on the cancel
+   * button is deliberate: that button's selectors are broad enough to match
+   * unrelated sidebar icons, so "was it there" says nothing about whether
+   * anything changed.
    */
   private async resetSearch(settleMs = 0): Promise<void> {
     await this.run<void>(
       `const box = pick(${this.q(SEL.searchBox)});
+       let cleared = false;
        if (box) {
          if (box.isContentEditable) {
+           if ((box.textContent || '').length > 0) { cleared = true; }
            box.textContent = '';
            box.dispatchEvent(new InputEvent('input', { bubbles: true }));
          } else {
+           if ((box.value || '').length > 0) { cleared = true; }
            box.value = '';
            box.dispatchEvent(new Event('input', { bubbles: true }));
          }
        }
        const cancelBtn = document.querySelector('#side button[aria-label*="Cancel" i], #side [data-icon="x-alt"], #side [data-icon="x"], #side [data-icon="back"]');
        if (cancelBtn) cancelBtn.click();
-       ${settleMs > 0 ? `await sleep(${settleMs});` : ''}`,
+       ${settleMs > 0 ? `if (cleared) await sleep(${settleMs});` : ''}`,
       { fallback: undefined, degradeOnError: false, label: 'whatsapp: reset search' }
     )
   }

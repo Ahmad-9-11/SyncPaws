@@ -1,9 +1,9 @@
 /**
  * ResultList — the scrollable body of the popup. Renders a small section header
- * ("Contacts · N" for the empty query, otherwise a match count), the rows
- * themselves, and the empty / loading / error placeholders. Keeps the
- * keyboard-highlighted row scrolled into view, and pages the contact index in as
- * the user reaches the bottom.
+ * ("Chats" for the empty query, otherwise a match count), the rows themselves,
+ * and the empty / loading / error placeholders. Keeps the keyboard-highlighted
+ * row scrolled into view, and pages the chat list in as the user reaches the
+ * bottom.
  */
 import { useCallback, useEffect, useRef } from 'react'
 import type { SearchResult } from '@shared/types'
@@ -67,7 +67,7 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
       return (
         <Placeholder
           icon={<PawIcon size={24} />}
-          title={isSearch ? 'Searching…' : 'Loading contacts…'}
+          title={isSearch ? 'Searching…' : 'Loading chats…'}
           muted
         />
       )
@@ -77,8 +77,8 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
     ) : (
       <Placeholder
         icon={<PawIcon size={24} />}
-        title="No contacts yet"
-        hint="Connect a platform in Settings to get started."
+        title="No chats yet"
+        hint="Message someone and they'll show up here, newest first."
       />
     )
   }
@@ -90,25 +90,22 @@ export function ResultList({ onToggle, onSelectChat, onOpen }: ResultListProps):
     <div className="min-h-0 flex-1 overflow-hidden">
       <div className="flex items-baseline justify-between px-sm pb-1 pt-xs">
         <span className="text-micro font-semibold uppercase tracking-wide text-fg-subtle">
-          {isSearch ? `${results.length} result${results.length === 1 ? '' : 's'}` : 'Contacts'}
+          {isSearch ? `${results.length} result${results.length === 1 ? '' : 's'}` : 'Chats'}
         </span>
         {!isSearch && (
           <span className="text-micro text-fg-subtle">
-            {/* `contactsTotal` is the whole index; `results.length` is what has been
-                paged in so far. During a cold walk the two differ, and seeing the
-                number climb is how the user knows more is still coming. */}
-            {loadingMore
-              ? `${results.length} of ${contactsTotal}`
-              : hasMore
-                ? `${contactsTotal} contacts`
-                : `${results.length}`}
+            {/* `contactsTotal` is the whole list, `results.length` what has been
+                paged into the DOM. On a cold start the two are equal immediately —
+                the list is read whole, not grown a batch at a time — so this only
+                separates while the user is scrolling. */}
+            {hasMore ? `${results.length} of ${contactsTotal}` : `${results.length}`}
           </span>
         )}
       </div>
       <div
         ref={scrollRef}
         role="listbox"
-        aria-label={isSearch ? 'Search results' : 'Contacts'}
+        aria-label={isSearch ? 'Search results' : 'Chats'}
         onScroll={onScroll}
         className="sp-scroll max-h-[300px] overflow-y-auto px-1 pb-1"
       >

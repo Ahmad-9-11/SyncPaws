@@ -37,8 +37,11 @@ import type {
 import type {
   ClipboardArmedEvent,
   ContactsChangedEvent,
+  DeleteMessageRequest,
+  EditMessageRequest,
   GetChatMessagesRequest,
   ListContactsRequest,
+  MessageActionResult,
   PickMediaResponse,
   SearchResultsLiveEvent,
   SendTypingRequest,
@@ -131,6 +134,16 @@ export interface SyncPawsApi {
   sendText(targets: SendTarget[], text: string): Promise<SendResult[]>
   /** Fan out a recorded voice note (data URL) to every chosen target. */
   sendVoiceNote(targets: SendTarget[], dataUrl: string, duration?: string): Promise<SendResult[]>
+  /**
+   * Retract one message inside an open conversation.
+   *
+   * A refusal (`ok: false`) is a normal answer, not an error: an adapter that
+   * cannot positively identify the message's row refuses rather than guessing,
+   * because a mis-targeted delete cannot be undone.
+   */
+  deleteMessage(req: DeleteMessageRequest): Promise<MessageActionResult>
+  /** Rewrite an already-sent message through the platform's own edit flow. */
+  editMessage(req: EditMessageRequest): Promise<MessageActionResult>
   /** Trigger native audio playback of a voice note on the platform. */
   playVoiceNote(req: PlayVoiceNoteRequest): Promise<boolean>
   /** The image currently on the OS clipboard (for the popup thumbnail), or null. */

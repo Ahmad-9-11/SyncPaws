@@ -1,6 +1,11 @@
 /**
  * Small, dependency-free formatting helpers shared by the renderers.
+ *
+ * `formatBytes` is re-exported rather than defined here: the size of an
+ * attachment is a fact the main process prints too (in the refusal for a file
+ * that is too large), and the two must agree to the byte.
  */
+export { formatBytes } from '@shared/attachments'
 
 /** Human, compact relative time ("now", "5m", "3h", "2d", "Mar 4"). */
 export function relativeTime(epochMs: number | undefined, now = Date.now()): string {
@@ -21,14 +26,6 @@ export function relativeTime(epochMs: number | undefined, now = Date.now()): str
 export function formatTime(epochMs: number | undefined): string {
   if (!epochMs) return ''
   return new Date(epochMs).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-}
-
-/** Compact byte size for the clipboard thumbnail ("48 KB", "1.2 MB"). */
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  const kb = bytes / 1024
-  if (kb < 1024) return `${Math.round(kb)} KB`
-  return `${(kb / 1024).toFixed(1)} MB`
 }
 
 /** Up-to-two-letter initials for an avatar fallback. */

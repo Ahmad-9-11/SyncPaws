@@ -12,11 +12,13 @@ import { useTheme } from '../shared/useTheme'
 import { usePopupStore } from './store'
 import { useAiStore } from './ai/store'
 import { useSearch, usePopupLifecycle, useAutoResize, useSend, useSendText, useSendMedia } from './hooks'
+import { useFileDrop } from './useFileDrop'
 import { SearchBar } from './SearchBar'
 import { ClipboardBanner } from './ClipboardBanner'
 import { ResultList } from './ResultList'
 import { Composer } from './Composer'
 import { ChatModal } from './ChatModal'
+import { DropPicker, DropConfirm, DropHint, ErrorToast } from './DropPicker'
 import { AiWorkspace } from './ai/AiWorkspace'
 
 export function App(): JSX.Element {
@@ -47,6 +49,8 @@ export function App(): JSX.Element {
 
   const activeChat = usePopupStore((s) => s.activeChat)
   const setActiveChat = usePopupStore((s) => s.setActiveChat)
+  const pendingDrop = usePopupStore((s) => s.pendingDrop)
+  const dragActive = usePopupStore((s) => s.dragActive)
   const results = usePopupStore((s) => s.results)
   const highlight = usePopupStore((s) => s.highlight)
   const selected = usePopupStore((s) => s.selected)
@@ -97,6 +101,9 @@ export function App(): JSX.Element {
   usePopupLifecycle(handleShown)
   useSearch()
   useAutoResize(panelRef)
+  // Listens at the window, so a file dropped anywhere on the popup is caught no
+  // matter which view happens to be up.
+  useFileDrop()
 
   // The explicit multi-select wins; otherwise fall back to the highlighted row
   // so a single Enter still sends without an extra click.
@@ -153,20 +160,38 @@ export function App(): JSX.Element {
     }
   }, [highlight, results, setActiveChat])
 
+  // True when the panel is showing the search card — which is the one view that
+  // reports an error itself, through `ResultList`. Every other view needs the
+  // toast, or a problem that happened while it was up goes unmentioned.
+  const showsList = !pendingDrop && viewMode === 'search' && !activeChat
+
   return (
     // Transparent gutter so the card's drop shadow isn't clipped by the window.
-    <div ref={panelRef} className="inline-block p-2.5">
-      {viewMode === 'ai' ? (
+    // `relative` so the drag hint can cover the whole card while a file is
+    // carried over it.
+    <div ref={panelRef} className="relative inline-block p-2.5">
+      {pendingDrop && !activeChat ? (
+        // A dropped file takes over the panel. It is a deliberate act with an
+        // unanswered question attached — who is this for? — and the answer needs
+        // the room a list takes. Nothing else can be in progress at that moment,
+        // since the picker replaces every other view rather than stacking on one.
+        <DropPicker />
+      ) : viewMode === 'ai' ? (
         <AiWorkspace
           onBack={() => setMode('search')}
           onClose={() => void window.syncpaws.closePopup()}
         />
       ) : activeChat ? (
-        <ChatModal
-          chat={activeChat}
-          onBack={() => setActiveChat(null)}
-          onClose={() => void window.syncpaws.closePopup()}
-        />
+        // `relative` so the drop confirmation covers exactly this card and not
+        // the transparent gutter around it.
+        <div className="relative">
+          <ChatModal
+            chat={activeChat}
+            onBack={() => setActiveChat(null)}
+            onClose={() => void window.syncpaws.closePopup()}
+          />
+          <DropConfirm chat={activeChat} />
+        </div>
       ) : (
         <div
           onKeyDown={onKeyDown}
@@ -177,6 +202,7 @@ export function App(): JSX.Element {
               ref={inputRef}
               onEnter={focusComposer}
               onOpenAi={() => setMode('ai')}
+              onClose={() => void window.syncpaws.closePopup()}
             />
           </div>
           <ClipboardBanner />
@@ -188,6 +214,8 @@ export function App(): JSX.Element {
           <Composer ref={composerRef} targets={targets} onSubmit={handleSubmit} />
         </div>
       )}
+      {dragActive && !pendingDrop && <DropHint />}
+      {!showsList && <ErrorToast />}
     </div>
   )
 }
